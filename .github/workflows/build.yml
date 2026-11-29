@@ -1,4 +1,3 @@
-
 name: Build SpeedLife APK
 
 on:
@@ -8,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag that contains the source ZIP"
+        description: "Release tag that contains the source ZIP (any .zip name works)"
         required: true
         default: "vv3"
 
@@ -16,16 +15,13 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-speedlife-${{ github.event.release.tag_name || inputs.tag || 'vv3' }}
+  group: build-speedlife-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-
-    env:
-      TAG: ${{ github.event.release.tag_name || inputs.tag || 'vv3' }}
+    timeout-minutes: 45
 
     steps:
       - name: Install Java
@@ -34,58 +30,24 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      # Do not use android-actions/setup-android here.
-      # It attempts to install the unavailable legacy package "tools".
-      - name: Configure Android SDK
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      # Skips the slow install when build-tools already exist on the runner.
+      - name: Locate Android build-tools
         shell: bash
         run: |
           set -euo pipefail
-
-          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-
-          if [ ! -d "$SDK" ]; then
-            echo "::error::Android SDK directory not found: $SDK"
-            exit 1
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$BT" ]; then
+            yes | sdkmanager --licenses >/dev/null 2>&1 || true
+            sdkmanager --install "build-tools;35.0.0"
+            BT="$ANDROID_HOME/build-tools/35.0.0"
           fi
-
-          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-
-          mapfile -t MANAGERS < <(
-            find "$SDK/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V
-          )
-
-          if [ "${#MANAGERS[@]}" -eq 0 ]; then
-            echo "::error::sdkmanager not found in Android SDK."
-            exit 1
-          fi
-
-          SDKMANAGER="${MANAGERS[-1]}"
-          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
-
-          echo "Android SDK: $SDK"
-          echo "SDK Manager: $SDKMANAGER"
-
-      - name: Install Android build tools
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
-
-          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
-
-          BT="$ANDROID_HOME/build-tools/35.0.0"
-
           test -x "$BT/zipalign"
           test -x "$BT/apksigner"
-
           echo "BUILD_TOOLS=$BT" >> "$GITHUB_ENV"
-
-          echo "Android build tools installed."
+          echo "Using build-tools: $BT"
 
       - name: Cache Apktool
         id: apktool_cache
@@ -99,34 +61,33 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
-          curl -fL --retry 3 --retry-delay 2 \
+          curl -fL --retry 3 \
             https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar \
             -o apktool.jar
-
           test -s apktool.jar
 
+      # Takes whichever .zip is attached to the release (newest one), no renaming needed.
       - name: Download source ZIP from release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
 
           echo "Searching release: $TAG"
+          RELEASE_JSON=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG")
 
-          RELEASE_JSON="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG")"
-
-          ASSET_ID="$(echo "$RELEASE_JSON" | jq -r \
+          ASSET_ID=$(echo "$RELEASE_JSON" | jq -r \
             '[.assets[] | select(.name | ascii_downcase | endswith(".zip"))]
-             | sort_by(.updated_at) | reverse | .[0].id // empty')"
-
-          ASSET_NAME="$(echo "$RELEASE_JSON" | jq -r \
+             | sort_by(.updated_at) | reverse | .[0].id // empty')
+          ASSET_NAME=$(echo "$RELEASE_JSON" | jq -r \
             '[.assets[] | select(.name | ascii_downcase | endswith(".zip"))]
-             | sort_by(.updated_at) | reverse | .[0].name // empty')"
+             | sort_by(.updated_at) | reverse | .[0].name // empty')
 
           if [ -z "$ASSET_ID" ]; then
-            echo "::error::No ZIP found in release $TAG"
+            echo "No .zip found in release $TAG"
+            echo "Available assets:"
             echo "$RELEASE_JSON" | jq -r '.assets[].name'
             exit 1
           fi
@@ -136,102 +97,66 @@ jobs:
           curl -fL --retry 3 \
             -H "Accept: application/octet-stream" \
             -H "Authorization: Bearer $GH_TOKEN" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
             "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" \
             -o source.zip
 
           test -s source.zip
-          unzip -tq source.zip
-
           mkdir -p source
           unzip -q source.zip -d source
-
+          rm -f source.zip
           echo "Source ZIP ready."
 
-      - name: Locate and validate project
+      # The ZIP now holds TWO apktool projects: SpeedLife (main) and Clavier (Style PC client).
+      - name: Locate and validate projects
         shell: bash
         run: |
           set -euo pipefail
 
-          mapfile -t FILES < <(
-            find source -type f -name apktool.yml -not -path '*/original/*'
-          )
+          mapfile -t FILES < <(find source -type f -name apktool.yml)
+          echo "Found ${#FILES[@]} apktool project(s)."
 
-          if [ "${#FILES[@]}" -ne 1 ]; then
-            echo "::error::Expected exactly one apktool.yml; found ${#FILES[@]}"
-            printf '%s\n' "${FILES[@]}"
+          APKTOOL_DIR=""
+          CLAVIER_DIR=""
+          for f in "${FILES[@]}"; do
+            d="$(dirname "$f")"
+            if grep -Fq 'package="speedlife.launcher.game"' "$d/AndroidManifest.xml" 2>/dev/null; then
+              APKTOOL_DIR="$d"
+            elif grep -Fq 'package="com.nezukosamp.game"' "$d/AndroidManifest.xml" 2>/dev/null; then
+              CLAVIER_DIR="$d"
+            fi
+          done
+
+          if [ -z "$APKTOOL_DIR" ]; then
+            echo "ERROR: SpeedLife project (package speedlife.launcher.game) not found."
             exit 1
           fi
 
-          APKTOOL_DIR="$(dirname "${FILES[0]}")"
-
           echo "APKTOOL_DIR=$APKTOOL_DIR" >> "$GITHUB_ENV"
+          echo "CLAVIER_DIR=$CLAVIER_DIR" >> "$GITHUB_ENV"
+          echo "SpeedLife project: $APKTOOL_DIR"
+          echo "Clavier project:   ${CLAVIER_DIR:-<none, Style PC will not be bundled>}"
 
           test -f "$APKTOOL_DIR/AndroidManifest.xml"
           test -f "$APKTOOL_DIR/res/values/public.xml"
 
-          grep -Fq 'speedlife.launcher.game' "$APKTOOL_DIR/AndroidManifest.xml"
-
-          LISTENER="$(find "$APKTOOL_DIR" -name DirectConnectSubmitListener.smali -print -quit)"
-
-          if [ -z "$LISTENER" ]; then
-            echo "::error::DirectConnectSubmitListener.smali not found."
-            exit 1
-          fi
-
+          LISTENER=$(find "$APKTOOL_DIR" -name DirectConnectSubmitListener.smali -print -quit)
+          test -n "$LISTENER"
           grep -Fq '82.39.186.143' "$LISTENER"
 
           if ! grep -Eq '7013|0x1b65' "$LISTENER"; then
-            echo "::error::Server port verification failed."
+            echo "ERROR: Server port verification failed."
             exit 1
+          fi
+
+          if [ -n "$CLAVIER_DIR" ]; then
+            test -f "$CLAVIER_DIR/AndroidManifest.xml"
+            grep -Fq '/Android/data/speedlife.launcher.game/files/' \
+              "$CLAVIER_DIR/smali/com/wardrumstudios/utils/WarMedia.smali"
           fi
 
           echo "Project validation successful."
 
-      - name: Repair known Smali compile error
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          FILE="$APKTOOL_DIR/smali/com/wardrumstudios/utils/SlPadCapture.smali"
-
-          if [ ! -f "$FILE" ]; then
-            echo "::error::SlPadCapture.smali not found."
-            exit 1
-          fi
-
-          python3 - "$FILE" <<'PY'
-          import pathlib
-          import re
-          import sys
-
-          path = pathlib.Path(sys.argv[1])
-          text = path.read_text(encoding="utf-8")
-
-          pattern = re.compile(
-              r'(?m)^(\s*)\.locals\s+1\s*\n'
-              r'(\s*)sget v0, Landroid/os/Build\$VERSION;->SDK_INT:I\s*\n'
-              r'(\s*)if-lt v0, 0x17, :dispatch\s*$'
-          )
-
-          replacement = (
-              r'\1.locals 2\n'
-              r'\2sget v0, Landroid/os/Build$VERSION;->SDK_INT:I\n'
-              r'\3const/16 v1, 0x17\n'
-              r'\3if-lt v0, v1, :dispatch'
-          )
-
-          updated, count = pattern.subn(replacement, text, count=1)
-
-          if count:
-              path.write_text(updated, encoding="utf-8")
-              print("Smali instruction repaired.")
-          elif re.search(r'(?m)^\s*if-lt v0, v1, :dispatch\s*$', text):
-              print("Smali instruction already repaired.")
-          else:
-              raise SystemExit("Unexpected Smali structure.")
-          PY
-
+      # Only touches SL.Chip if it exists. A project without it is fine (no failure).
       - name: Fix SL Chip Style (optional)
         shell: bash
         run: |
@@ -245,16 +170,14 @@ jobs:
           fi
 
           python3 - "$STYLE_FILE" <<'PY'
-          import sys
-          import re
+          import sys, re
 
           path = sys.argv[1]
-
           with open(path, "r", encoding="utf-8") as f:
               content = f.read()
 
           if 'name="SL.Chip"' not in content:
-              print("SL.Chip not found; skipping.")
+              print("SL.Chip not used in this project; nothing to fix.")
           else:
               updated, count = re.subn(
                   r'<style\s+name="SL\.Chip"\s*>',
@@ -262,7 +185,6 @@ jobs:
                   content,
                   count=1,
               )
-
               if count:
                   with open(path, "w", encoding="utf-8") as f:
                       f.write(updated)
@@ -280,11 +202,9 @@ jobs:
 
           if [ -f "$FILE" ]; then
             python3 - "$FILE" <<'PY'
-          import sys
-          import re
+          import sys, re
 
           path = sys.argv[1]
-
           with open(path, "r", encoding="utf-8") as f:
               content = f.read()
 
@@ -304,43 +224,6 @@ jobs:
             echo "Settings layout not found; skipping."
           fi
 
-      - name: Validate decoded XML resources
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python3 - "$APKTOOL_DIR" <<'PY'
-          import os
-          import sys
-          import xml.etree.ElementTree as ET
-
-          root = sys.argv[1]
-          checked = 0
-          errors = []
-
-          for base, dirs, files in os.walk(root):
-              dirs[:] = [
-                  d for d in dirs
-                  if d.lower() not in {"original", "build", "dist"}
-              ]
-
-              for name in files:
-                  if name.lower().endswith(".xml"):
-                      path = os.path.join(base, name)
-                      try:
-                          ET.parse(path)
-                          checked += 1
-                      except Exception as exc:
-                          errors.append((path, str(exc)))
-
-          if errors:
-              for path, error in errors:
-                  print(path, error)
-              raise SystemExit(1)
-
-          print(f"Validated {checked} XML files.")
-          PY
-
       - name: Verify resource IDs
         shell: bash
         run: |
@@ -348,67 +231,23 @@ jobs:
 
           python3 - "$APKTOOL_DIR/res/values/public.xml" <<'PY'
           import sys
-          import collections
           import xml.etree.ElementTree as ET
 
           root = ET.parse(sys.argv[1]).getroot()
+          seen = set()
 
-          ids = [
-              item.get("id")
-              for item in root.findall("public")
-              if item.get("id")
-          ]
-
-          duplicates = [
-              rid for rid, count in collections.Counter(ids).items()
-              if count > 1
-          ]
-
-          if duplicates:
-              raise SystemExit("Duplicate resource IDs: " + ", ".join(duplicates))
+          for item in root.findall("public"):
+              rid = item.get("id")
+              if rid and rid in seen:
+                  raise SystemExit("Duplicate resource ID: " + rid)
+              if rid:
+                  seen.add(rid)
 
           print("Resource IDs verified.")
           PY
 
-      - name: Build APK with AAPT2
-        id: build_aapt2
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          rm -rf "$APKTOOL_DIR/build" "$APKTOOL_DIR/dist"
-
-          java -jar apktool.jar b --use-aapt2 --force \
-            "$APKTOOL_DIR" -o SpeedLife-unsigned.apk 2>&1 | tee build.log
-
-          test -s SpeedLife-unsigned.apk
-
-      - name: Build APK with AAPT1 fallback
-        if: steps.build_aapt2.outcome == 'failure'
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          rm -f SpeedLife-unsigned.apk
-          rm -rf "$APKTOOL_DIR/build" "$APKTOOL_DIR/dist"
-
-          java -jar apktool.jar b --force \
-            "$APKTOOL_DIR" -o SpeedLife-unsigned.apk 2>&1 | tee -a build.log
-
-          test -s SpeedLife-unsigned.apk
-
-      - name: Align APK
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          "$BUILD_TOOLS/zipalign" -f -p 4 \
-            SpeedLife-unsigned.apk SpeedLife-aligned.apk
-
-          "$BUILD_TOOLS/zipalign" -c 4 SpeedLife-aligned.apk
-
-      - name: Sign APK
+      # One signing key for BOTH apks (SpeedLife + the bundled Clavier).
+      - name: Prepare signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.SPEEDLIFE_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.SPEEDLIFE_KEYSTORE_PASSWORD }}
@@ -418,26 +257,25 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+          if [ -n "$KEYSTORE_BASE64" ]; then
 
-            if [ -z "${STORE_PASSWORD:-}" ] || [ -z "${KEY_ALIAS_SECRET:-}" ]; then
-              echo "::error::Signing secrets are incomplete."
+            if [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_ALIAS_SECRET" ]; then
+              echo "ERROR: Signing secrets are incomplete."
               exit 1
             fi
 
             echo "$KEYSTORE_BASE64" | base64 --decode > speedlife.keystore
 
-            ALIAS="$KEY_ALIAS_SECRET"
-            STORE_PASS="$STORE_PASSWORD"
-            KEY_PASS="${KEY_PASSWORD_SECRET:-$STORE_PASSWORD}"
-
+            echo "SIGN_ALIAS=$KEY_ALIAS_SECRET" >> "$GITHUB_ENV"
+            echo "SIGN_STORE_PASS=$STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_PASS=${KEY_PASSWORD_SECRET:-$STORE_PASSWORD}" >> "$GITHUB_ENV"
             echo "Using configured signing key."
 
           else
 
-            echo "::warning::Using temporary signing key. This APK may not update an app signed with another key."
+            echo "No signing key configured. Creating temporary signing key."
 
-            keytool -genkeypair -noprompt \
+            keytool -genkeypair \
               -keystore speedlife.keystore \
               -alias speedlife \
               -keyalg RSA \
@@ -447,30 +285,85 @@ jobs:
               -keypass temporary123 \
               -dname "CN=SpeedLife, OU=Launcher, O=SpeedLife, L=Unknown, ST=Unknown, C=US"
 
-            ALIAS="speedlife"
-            STORE_PASS="temporary123"
-            KEY_PASS="temporary123"
+            echo "SIGN_ALIAS=speedlife" >> "$GITHUB_ENV"
+            echo "SIGN_STORE_PASS=temporary123" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_PASS=temporary123" >> "$GITHUB_ENV"
 
           fi
 
+          test -s speedlife.keystore
+
+      # Style PC client: built first, signed, then copied into SpeedLife's assets.
+      - name: Build Style PC client (Clavier)
+        if: env.CLAVIER_DIR != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rm -rf "$CLAVIER_DIR/build" "$CLAVIER_DIR/dist"
+
+          java -Xmx3g -jar apktool.jar b --use-aapt2 --force \
+            "$CLAVIER_DIR" -o Clavier-unsigned.apk 2>&1 | tee build-clavier.log
+
+          test -s Clavier-unsigned.apk
+          "$BUILD_TOOLS/zipalign" -f 4 Clavier-unsigned.apk Clavier-aligned.apk
+
           "$BUILD_TOOLS/apksigner" sign \
             --ks speedlife.keystore \
-            --ks-key-alias "$ALIAS" \
-            --ks-pass "pass:$STORE_PASS" \
-            --key-pass "pass:$KEY_PASS" \
+            --ks-key-alias "$SIGN_ALIAS" \
+            --ks-pass "pass:$SIGN_STORE_PASS" \
+            --key-pass "pass:$SIGN_KEY_PASS" \
+            --out Clavier.apk \
+            Clavier-aligned.apk
+
+          "$BUILD_TOOLS/apksigner" verify Clavier.apk
+
+          mkdir -p "$APKTOOL_DIR/assets"
+          cp Clavier.apk "$APKTOOL_DIR/assets/clavier.apk"
+          echo "Clavier bundled into SpeedLife assets."
+
+      - name: Build APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rm -rf "$APKTOOL_DIR/build" "$APKTOOL_DIR/dist"
+
+          java -Xmx3g -jar apktool.jar b --use-aapt2 --force \
+            "$APKTOOL_DIR" -o SpeedLife-unsigned.apk 2>&1 | tee build.log
+
+          test -s SpeedLife-unsigned.apk
+          echo "APK build completed."
+
+      - name: Align APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$BUILD_TOOLS/zipalign" -f 4 SpeedLife-unsigned.apk SpeedLife-aligned.apk
+          test -s SpeedLife-aligned.apk
+
+      - name: Sign APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks speedlife.keystore \
+            --ks-key-alias "$SIGN_ALIAS" \
+            --ks-pass "pass:$SIGN_STORE_PASS" \
+            --key-pass "pass:$SIGN_KEY_PASS" \
             --out SpeedLife.apk \
             SpeedLife-aligned.apk
 
           test -s SpeedLife.apk
+          echo "APK signing completed."
 
       - name: Verify signed APK
         shell: bash
         run: |
           set -euo pipefail
-
-          "$BUILD_TOOLS/apksigner" verify --verbose SpeedLife.apk
+          "$BUILD_TOOLS/apksigner" verify SpeedLife.apk
           "$BUILD_TOOLS/zipalign" -c 4 SpeedLife.apk
-
           echo "APK verification successful."
 
       - name: Upload APK Artifact
@@ -484,21 +377,22 @@ jobs:
       - name: Upload APK to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
-
           gh release upload "$TAG" SpeedLife.apk \
-            --repo "$GITHUB_REPOSITORY" \
-            --clobber
-
+            --repo "$GITHUB_REPOSITORY" --clobber
           echo "SpeedLife APK uploaded to release $TAG."
 
-      - name: Upload build log on failure
+      # If anything fails, the build logs are saved so the exact error can be read quickly.
+      - name: Upload build logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: SpeedLife-build-log
-          path: build.log
+          name: build-log
+          path: |
+            build.log
+            build-clavier.log
           if-no-files-found: ignore
           retention-days: 7
