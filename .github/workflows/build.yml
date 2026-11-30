@@ -121,7 +121,7 @@ jobs:
             d="$(dirname "$f")"
             if grep -Fq 'package="speedlife.launcher.game"' "$d/AndroidManifest.xml" 2>/dev/null; then
               APKTOOL_DIR="$d"
-            elif grep -Fq 'package="com.nezukosamp.game"' "$d/AndroidManifest.xml" 2>/dev/null; then
+            elif grep -Fq 'package="speedlife.launcherPC.game"' "$d/AndroidManifest.xml" 2>/dev/null; then
               CLAVIER_DIR="$d"
             fi
           done
@@ -150,7 +150,7 @@ jobs:
 
           if [ -n "$CLAVIER_DIR" ]; then
             test -f "$CLAVIER_DIR/AndroidManifest.xml"
-            grep -Fq '/Android/data/speedlife.launcher.game/files/' \
+            grep -Fq '/Android/data/speedlife.launcherPC.game/files/' \
               "$CLAVIER_DIR/smali/com/wardrumstudios/utils/WarMedia.smali"
           fi
 
