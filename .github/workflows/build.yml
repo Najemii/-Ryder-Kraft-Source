@@ -11,12 +11,14 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
       - name: Unzip project
         run: unzip -q FamilyGameProject.zip -d proj
 
-      - uses: actions/setup-java@v4
+      - name: Setup Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
@@ -31,11 +33,12 @@ jobs:
           gh release download "$TAG" -R ruffle-rs/ruffle -p '*web-selfhosted.zip' -D r
           unzip -q r/*.zip -d app/src/main/assets/ruffle
 
-      - uses: gradle/actions/setup-gradle@v3
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: "8.5"
 
-      - name: Build
+      - name: Build APK
         working-directory: proj
         run: gradle assembleDebug
 
@@ -44,6 +47,12 @@ jobs:
           cp proj/app/build/outputs/apk/debug/app-debug.apk FamilyGame.apk
           ls -la FamilyGame.apk
           unzip -tq FamilyGame.apk
+
+      - name: Upload artifact (backup)
+        uses: actions/upload-artifact@v4
+        with:
+          name: FamilyGame-apk
+          path: FamilyGame.apk
 
       - name: Publish APK as a release
         env:
