@@ -1,81 +1,42 @@
-
-name: Anika Odyssey - SWF Decompiler
+name: Build APK
 
 on:
-  workflow_dispatch:
   push:
-    paths:
-      - "anika-s-odyssey.swf"
-      - ".github/workflows/build.yml"
+  workflow_dispatch:
 
 jobs:
-  extract:
+  build:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout game repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Check SWF file
-        run: |
-          test -f anika-s-odyssey.swf
+      - name: Unzip project
+        run: unzip -q FamilyGameProject.zip -d proj
 
-      - name: Download JPEXS
-        run: |
-          git clone --depth 1 \
-            https://github.com/jindrapetrik/jpexs-decompiler.git \
-            tools/jpexs-decompiler
-
-      - name: Build JPEXS Docker image
-        run: |
-          docker build \
-            -t ffdec \
-            tools/jpexs-decompiler
-
-      - name: Create extraction folders
-        run: |
-          mkdir -p extracted/all
-          mkdir -p extracted/xfl
-
-      - name: Extract scripts and resources
-        run: |
-          docker run --rm \
-            -v "$GITHUB_WORKSPACE:/work" \
-            ffdec \
-            -cli \
-            -onerror ignore \
-            -export all \
-            /work/extracted/all \
-            /work/anika-s-odyssey.swf
-
-      - name: Export editable XFL project
-        run: |
-          docker run --rm \
-            -v "$GITHUB_WORKSPACE:/work" \
-            ffdec \
-            -cli \
-            -onerror ignore \
-            -export xfl \
-            /work/extracted/xfl \
-            /work/anika-s-odyssey.swf
-
-      - name: Generate extraction report
-        if: always()
-        run: |
-          echo "Anika's Odyssey extraction report" \
-            > extracted/REPORT.txt
-          find extracted -type f \
-            >> extracted/REPORT.txt
-
-      - name: Create ZIP archive
-        if: always()
-        run: |
-          zip -r Anikas-Odyssey-Extracted.zip extracted
-
-      - name: Upload extracted files
-        if: always()
-        uses: actions/upload-artifact@v4
+      - uses: actions/setup-java@v4
         with:
-          name: Anikas-Odyssey-Extracted
-          path: Anikas-Odyssey-Extracted.zip
-          if-no-files-found: warn
+          distribution: temurin
+          java-version: 17
+
+      - name: Download Ruffle (offline player)
+        working-directory: proj
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=$(gh release list -R ruffle-rs/ruffle --limit 1 --json tagName -q '.[0].tagName')
+          mkdir -p r app/src/main/assets/ruffle
+          gh release download "$TAG" -R ruffle-rs/ruffle -p '*web-selfhosted.zip' -D r
+          unzip -q r/*.zip -d app/src/main/assets/ruffle
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: "8.5"
+
+      - name: Build
+        working-directory: proj
+        run: gradle assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FamilyGame-apk
+          path: proj/app/build/outputs/apk/debug/*.apk
