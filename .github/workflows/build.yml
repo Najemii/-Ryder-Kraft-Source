@@ -106,7 +106,7 @@ jobs:
           rm -f source.zip
           echo "Source ZIP ready."
 
-      # The ZIP now holds TWO apktool projects: SpeedLife (main) and Clavier (Style PC client).
+      # The ZIP holds TWO apktool projects: SpeedLife (Mobile) and SpeedLife PC. They are built as two separate APKs.
       - name: Locate and validate projects
         shell: bash
         run: |
@@ -134,7 +134,7 @@ jobs:
           echo "APKTOOL_DIR=$APKTOOL_DIR" >> "$GITHUB_ENV"
           echo "CLAVIER_DIR=$CLAVIER_DIR" >> "$GITHUB_ENV"
           echo "SpeedLife project: $APKTOOL_DIR"
-          echo "Clavier project:   ${CLAVIER_DIR:-<none, Style PC will not be bundled>}"
+          echo "Clavier project:   ${CLAVIER_DIR:-<none, PC app will be skipped>}"
 
           test -f "$APKTOOL_DIR/AndroidManifest.xml"
           test -f "$APKTOOL_DIR/res/values/public.xml"
@@ -246,7 +246,7 @@ jobs:
           print("Resource IDs verified.")
           PY
 
-      # One signing key for BOTH apks (SpeedLife + the bundled Clavier).
+      # One signing key for BOTH apks (SpeedLife + SpeedLife PC).
       - name: Prepare signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.SPEEDLIFE_KEYSTORE_BASE64 }}
@@ -292,35 +292,6 @@ jobs:
           fi
 
           test -s speedlife.keystore
-
-      # Style PC client: built first, signed, then copied into SpeedLife's assets.
-      - name: Build Style PC client (Clavier)
-        if: env.CLAVIER_DIR != ''
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          rm -rf "$CLAVIER_DIR/build" "$CLAVIER_DIR/dist"
-
-          java -Xmx3g -jar apktool.jar b --use-aapt2 --force \
-            "$CLAVIER_DIR" -o Clavier-unsigned.apk 2>&1 | tee build-clavier.log
-
-          test -s Clavier-unsigned.apk
-          "$BUILD_TOOLS/zipalign" -f 4 Clavier-unsigned.apk Clavier-aligned.apk
-
-          "$BUILD_TOOLS/apksigner" sign \
-            --ks speedlife.keystore \
-            --ks-key-alias "$SIGN_ALIAS" \
-            --ks-pass "pass:$SIGN_STORE_PASS" \
-            --key-pass "pass:$SIGN_KEY_PASS" \
-            --out Clavier.apk \
-            Clavier-aligned.apk
-
-          "$BUILD_TOOLS/apksigner" verify Clavier.apk
-
-          mkdir -p "$APKTOOL_DIR/assets"
-          cp Clavier.apk "$APKTOOL_DIR/assets/clavier.apk"
-          echo "Clavier bundled into SpeedLife assets."
 
       - name: Build APK
         shell: bash
@@ -385,9 +356,58 @@ jobs:
             --repo "$GITHUB_REPOSITORY" --clobber
           echo "SpeedLife APK uploaded to release $TAG."
 
+      # SpeedLife PC is built after SpeedLife has been released, so a problem in it never blocks the Mobile app.
+      - name: Build SpeedLife PC app
+        id: pcbuild
+        if: env.CLAVIER_DIR != ''
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rm -rf "$CLAVIER_DIR/build" "$CLAVIER_DIR/dist"
+
+          java -Xmx3g -jar apktool.jar b --use-aapt2 --force \
+            "$CLAVIER_DIR" -o SpeedLife-PC-unsigned.apk 2>&1 | tee build-clavier.log
+
+          test -s SpeedLife-PC-unsigned.apk
+          "$BUILD_TOOLS/zipalign" -f 4 SpeedLife-PC-unsigned.apk SpeedLife-PC-aligned.apk
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks speedlife.keystore \
+            --ks-key-alias "$SIGN_ALIAS" \
+            --ks-pass "pass:$SIGN_STORE_PASS" \
+            --key-pass "pass:$SIGN_KEY_PASS" \
+            --out SpeedLife-PC.apk \
+            SpeedLife-PC-aligned.apk
+
+          "$BUILD_TOOLS/apksigner" verify SpeedLife-PC.apk
+          echo "SpeedLife PC APK ready."
+
+      - name: Upload PC APK Artifact
+        if: hashFiles('SpeedLife-PC.apk') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpeedLife-PC-APK
+          path: SpeedLife-PC.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload PC APK to GitHub Release
+        if: hashFiles('SpeedLife-PC.apk') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" SpeedLife-PC.apk \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          echo "SpeedLife PC APK uploaded to release $TAG."
+
       # If anything fails, the build logs are saved so the exact error can be read quickly.
       - name: Upload build logs on failure
-        if: failure()
+        if: failure() || steps.pcbuild.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
           name: build-log
