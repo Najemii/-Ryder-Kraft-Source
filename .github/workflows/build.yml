@@ -1,60 +1,81 @@
 
-name: Anika Odyssey Build
+name: Anika Odyssey - SWF Decompiler
 
 on:
   workflow_dispatch:
   push:
     paths:
-      - 'anika-s-odyssey.swf'
-      - '.github/workflows/build.yml'
+      - "anika-s-odyssey.swf"
+      - ".github/workflows/build.yml"
 
 jobs:
-  build:
+  extract:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout game repository
         uses: actions/checkout@v4
 
-      - name: Check game file
+      - name: Check SWF file
         run: |
-          if [ ! -f anika-s-odyssey.swf ]; then
-            echo "SWF file not found!"
-            exit 1
-          fi
+          test -f anika-s-odyssey.swf
 
-      - name: Prepare output
+      - name: Download JPEXS
         run: |
-          mkdir -p output
-          cp anika-s-odyssey.swf output/
-          sha256sum anika-s-odyssey.swf > output/checksum.txt
-          file anika-s-odyssey.swf > output/file-info.txt
-          stat anika-s-odyssey.swf >> output/file-info.txt
+          git clone --depth 1 \
+            https://github.com/jindrapetrik/jpexs-decompiler.git \
+            tools/jpexs-decompiler
 
-      - name: Create README
+      - name: Build JPEXS Docker image
         run: |
-          cat > output/README.txt << 'EOF'
-          Anika's Odyssey
-          Flash game archive
+          docker build \
+            -t ffdec \
+            tools/jpexs-decompiler
 
-          Original game file:
-          anika-s-odyssey.swf
-
-          This archive contains the original SWF
-          and technical file information.
-
-          It does not contain recovered original
-          ActionScript source code.
-          EOF
-
-      - name: Create ZIP
+      - name: Create extraction folders
         run: |
-          cd output
-          zip -r ../Anikas-Odyssey-Archive.zip .
+          mkdir -p extracted/all
+          mkdir -p extracted/xfl
 
-      - name: Upload ZIP artifact
+      - name: Extract scripts and resources
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            ffdec \
+            -cli \
+            -onerror ignore \
+            -export all \
+            /work/extracted/all \
+            /work/anika-s-odyssey.swf
+
+      - name: Export editable XFL project
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            ffdec \
+            -cli \
+            -onerror ignore \
+            -export xfl \
+            /work/extracted/xfl \
+            /work/anika-s-odyssey.swf
+
+      - name: Generate extraction report
+        if: always()
+        run: |
+          echo "Anika's Odyssey extraction report" \
+            > extracted/REPORT.txt
+          find extracted -type f \
+            >> extracted/REPORT.txt
+
+      - name: Create ZIP archive
+        if: always()
+        run: |
+          zip -r Anikas-Odyssey-Extracted.zip extracted
+
+      - name: Upload extracted files
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Anikas-Odyssey-Archive
-          path: Anikas-Odyssey-Archive.zip
-          if-no-files-found: error
+          name: Anikas-Odyssey-Extracted
+          path: Anikas-Odyssey-Extracted.zip
+          if-no-files-found: warn
