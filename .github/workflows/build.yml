@@ -66,7 +66,8 @@ jobs:
             -o apktool.jar
           test -s apktool.jar
 
-      # Takes whichever .zip is attached to the release (newest one), no renaming needed.
+      # Takes the newest .zip attached to the release (e.g. SpeedLife_Source_UpdateButton.zip).
+      # The APK that this workflow uploads is not a .zip, so it never gets picked as source.
       - name: Download source ZIP from release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -101,8 +102,10 @@ jobs:
             -o source.zip
 
           test -s source.zip
+
+          # jadx/ (decompiled Java, only for reading) and .github/ are not needed for the build
           mkdir -p source
-          unzip -q source.zip -d source
+          unzip -q source.zip -d source -x 'jadx/*' '*/jadx/*' '.github/*' '*/.github/*' '__MACOSX/*'
           echo "Source ZIP ready."
 
       - name: Locate and validate project
@@ -135,6 +138,25 @@ jobs:
           fi
 
           echo "Project validation successful."
+
+      # Makes sure the UPDATE button (download + unzip game data) is really inside this source ZIP.
+      - name: Verify UPDATE button files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          LDIR="$APKTOOL_DIR/smali/ro/alyn_sampmobile/launcher"
+
+          test -f "$LDIR/SlUpdater.smali"    || { echo "ERROR: SlUpdater.smali missing in the source ZIP"; exit 1; }
+          test -f "$LDIR/SlUpdateUi.smali"   || { echo "ERROR: SlUpdateUi.smali missing in the source ZIP"; exit 1; }
+          grep -Fq 'SlUpdater;->attach' "$LDIR/MainActivity.smali" \
+            || { echo "ERROR: MainActivity.smali does not call SlUpdater.attach"; exit 1; }
+          grep -Fq 'sl_update_button' "$APKTOOL_DIR/res/layout/activity_main.xml" \
+            || { echo "ERROR: UPDATE button missing in activity_main.xml"; exit 1; }
+          grep -Fq 'releases/download/Data/speedlife.launcher.game.zip' "$LDIR/SlUpdater.smali" \
+            || { echo "ERROR: data zip URL missing in SlUpdater.smali"; exit 1; }
+
+          echo "UPDATE button files found."
 
       # Only touches SL.Chip if it exists. A project without it is fine (no failure).
       - name: Fix SL Chip Style (optional)
@@ -246,7 +268,7 @@ jobs:
           "$BUILD_TOOLS/zipalign" -f 4 SpeedLife-unsigned.apk SpeedLife-aligned.apk
           test -s SpeedLife-aligned.apk
 
-      # NEW: keeps the same temporary signing key between builds, so each new APK installs over the old
+      # Keeps the same temporary signing key between builds, so each new APK installs over the old
       # one WITHOUT uninstalling (uninstalling deletes the game data in Android/data).
       - name: Restore saved signing key
         uses: actions/cache@v4
@@ -340,7 +362,16 @@ jobs:
             --repo "$GITHUB_REPOSITORY" --clobber
           echo "SpeedLife APK uploaded to release $TAG."
 
-      # If anything fails, the build log is saved so the exact error can be read quickly.
+      # If anything fails, the last lines of the build log are shown and the full log is saved.
+      - name: Show build error
+        if: failure()
+        shell: bash
+        run: |
+          if [ -f build.log ]; then
+            echo "===== last 60 lines of build.log ====="
+            tail -n 60 build.log
+          fi
+
       - name: Upload build log on failure
         if: failure()
         uses: actions/upload-artifact@v4
