@@ -139,24 +139,24 @@ jobs:
 
           echo "Project validation successful."
 
-      # Makes sure the UPDATE button (download + unzip game data) is really inside this source ZIP.
-      - name: Verify UPDATE button files
+      # Makes sure the splash-screen UPDATE system (check + download + unzip) is inside this source ZIP.
+      - name: Verify UPDATE system files
         shell: bash
         run: |
           set -euo pipefail
 
           LDIR="$APKTOOL_DIR/smali/ro/alyn_sampmobile/launcher"
 
-          test -f "$LDIR/SlUpdater.smali"    || { echo "ERROR: SlUpdater.smali missing in the source ZIP"; exit 1; }
-          test -f "$LDIR/SlUpdateUi.smali"   || { echo "ERROR: SlUpdateUi.smali missing in the source ZIP"; exit 1; }
-          grep -Fq 'SlUpdater;->attach' "$LDIR/MainActivity.smali" \
-            || { echo "ERROR: MainActivity.smali does not call SlUpdater.attach"; exit 1; }
-          grep -Fq 'sl_update_button' "$APKTOOL_DIR/res/layout/activity_main.xml" \
-            || { echo "ERROR: UPDATE button missing in activity_main.xml"; exit 1; }
+          test -f "$LDIR/SlUpdater.smali"  || { echo "ERROR: SlUpdater.smali missing in the source ZIP"; exit 1; }
+          test -f "$LDIR/SlUpdateUi.smali" || { echo "ERROR: SlUpdateUi.smali missing in the source ZIP"; exit 1; }
+          grep -Fq 'SlUpdater;->begin' "$LDIR/SplashActivity.smali" \
+            || { echo "ERROR: SplashActivity.smali does not call SlUpdater.begin"; exit 1; }
+          grep -Fq 'sl_sp_button' "$APKTOOL_DIR/res/layout/activity_splash.xml" \
+            || { echo "ERROR: UPDATE button missing in activity_splash.xml"; exit 1; }
           grep -Fq 'releases/download/Data/speedlife.launcher.game.zip' "$LDIR/SlUpdater.smali" \
             || { echo "ERROR: data zip URL missing in SlUpdater.smali"; exit 1; }
 
-          echo "UPDATE button files found."
+          echo "UPDATE system files found."
 
       # Only touches SL.Chip if it exists. A project without it is fine (no failure).
       - name: Fix SL Chip Style (optional)
