@@ -1,5 +1,5 @@
 
-name: NewLife - Decompile Native Libraries
+name: NewLife - Full Native Library Decompilation
 
 on:
   workflow_dispatch:
@@ -16,74 +16,123 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Install Java
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Java 21 and tools
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "21"
 
-      - name: Download ZIP from Release NL
+      - name: Download NL Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+
           mkdir -p input extracted output
+
           gh release download NL \
             --repo "$GITHUB_REPOSITORY" \
             --pattern "*.zip" \
             --dir input
 
-          echo "Downloaded release files:"
+          echo "Downloaded archives:"
           ls -lh input
 
-      - name: Extract all ZIP files
+          test -n "$(find input -name '*.zip' -type f)"
+
+      - name: Extract all archives
         run: |
-          for file in input/*.zip; do
-            [ -f "$file" ] || continue
-            name=$(basename "$file" .zip)
+          set -euo pipefail
+
+          for archive in input/*.zip; do
+            [ -f "$archive" ] || continue
+
+            name=$(basename "$archive" .zip)
+
             mkdir -p "extracted/$name"
-            unzip -o "$file" -d "extracted/$name"
+
+            unzip -oq "$archive" -d "extracted/$name"
           done
 
-      - name: Find the three native libraries
+          echo "Extraction completed"
+
+      - name: Locate native libraries
         run: |
+          set -euo pipefail
+
           mkdir -p output/libraries
 
-          for lib in libGTASA.so libsamp.so libSCAnd.so; do
-            found=$(find extracted -type f -name "$lib" | head -n 1)
+          for lib in \
+            libGTASA.so \
+            libsamp.so \
+            libSCAnd.so
+          do
+            mapfile -t matches < <(
+              find extracted -type f -name "$lib"
+            )
 
-            if [ -z "$found" ]; then
-              echo "::error::Missing library: $lib"
+            if [ "${#matches[@]}" -eq 0 ]; then
+              echo "::error::Missing $lib"
               exit 1
             fi
 
-            cp "$found" "output/libraries/$lib"
-            echo "Found: $found"
+            if [ "${#matches[@]}" -gt 1 ]; then
+              echo "::error::Multiple copies of $lib found"
+              exit 1
+            fi
+
+            cp "${matches[0]}" "output/libraries/$lib"
+
+            echo "Found $lib"
+            file "output/libraries/$lib"
           done
 
-      - name: Download latest Ghidra
+      - name: Download Ghidra
         run: |
-          URL=$(curl -fsSL \
-            https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
-            | jq -r '.assets[]
-              | select(.name | test("PUBLIC.*\\.zip$"; "i"))
-              | .browser_download_url' | head -n 1)
+          set -euo pipefail
 
-          if [ -z "$URL" ] || [ "$URL" = "null" ]; then
-            echo "::error::Could not find Ghidra release ZIP"
+          sudo apt-get update
+          sudo apt-get install -y curl jq unzip binutils
+
+          API="https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest"
+
+          URL=$(curl -fsSL "$API" |
+            jq -r '
+              [.assets[]
+              | select(.name | test("PUBLIC.*\\.zip$"; "i"))
+              | .browser_download_url][0] // empty
+            ')
+
+          if [ -z "$URL" ]; then
+            echo "::error::Ghidra download URL not found"
             exit 1
           fi
 
           curl -fL "$URL" -o /tmp/ghidra.zip
+
           mkdir -p /opt/ghidra
+
           unzip -q /tmp/ghidra.zip -d /opt/ghidra
 
-          GHIDRA_DIR=$(find /opt/ghidra -maxdepth 1 -type d \
+          GHIDRA_DIR=$(find /opt/ghidra \
+            -maxdepth 1 -type d \
             -name "ghidra_*" | head -n 1)
 
+          if [ -z "$GHIDRA_DIR" ]; then
+            echo "::error::Ghidra installation failed"
+            exit 1
+          fi
+
           echo "GHIDRA_DIR=$GHIDRA_DIR" >> "$GITHUB_ENV"
+
           test -x "$GHIDRA_DIR/support/analyzeHeadless"
 
-      - name: Create Ghidra decompiler script
+          echo "Ghidra installed: $GHIDRA_DIR"
+
+      - name: Create advanced decompiler script
         run: |
           mkdir -p scripts
 
@@ -91,8 +140,10 @@ jobs:
           #@category NewLife.Analysis
 
           import os
+          import traceback
 
           args = getScriptArgs()
+
           outdir = args[0]
           basename = args[1]
 
@@ -100,100 +151,200 @@ jobs:
               os.makedirs(outdir)
 
           cfile = os.path.join(outdir, basename + ".c")
-          report = os.path.join(outdir, basename + "_report.txt")
-          listing = os.path.join(outdir, basename + "_disassembly.txt")
+          report = os.path.join(
+              outdir, basename + "_report.txt"
+          )
+          listing = os.path.join(
+              outdir, basename + "_disassembly.txt"
+          )
+
+          program = currentProgram
 
           decompiler = ghidra.app.decompiler.DecompInterface()
-          decompiler.openProgram(currentProgram)
 
-          fm = currentProgram.getFunctionManager()
-          functions = fm.getFunctions(True)
+          options = ghidra.app.decompiler.DecompileOptions()
 
-          count = 0
+          decompiler.setOptions(options)
+          decompiler.toggleCCode(True)
+          decompiler.toggleSyntaxTree(True)
+
+          if not decompiler.openProgram(program):
+              raise Exception("Could not open program")
+
+          fm = program.getFunctionManager()
+          functions = list(fm.getFunctions(True))
+
+          total = len(functions)
+          successful = 0
           failed = 0
 
           with open(cfile, "w") as c:
-              c.write("/* Ghidra decompiled pseudocode */\n")
-              c.write("/* Not the original source code */\n\n")
+
+              c.write("/* NEWLIFE DECOMPILATION */\n")
+              c.write("/* Ghidra-generated pseudocode */\n")
+              c.write("/* NOT original source code */\n\n")
+
+              c.write("/* Program: " + program.getName() + " */\n")
+              c.write("/* Functions: " + str(total) + " */\n\n")
 
               with open(report, "w") as r:
-                  r.write("Program: " + currentProgram.getName() + "\n")
-                  r.write("Language: " + str(currentProgram.getLanguage()) + "\n\n")
 
-                  for func in functions:
-                      count += 1
-                      result = decompiler.decompileFunction(
-                          func, 120, monitor
-                      )
+                  r.write("NEWLIFE LIBRARY ANALYSIS\n")
+                  r.write("========================\n\n")
 
-                      c.write("\n/* Function: " +
-                              func.getName() + " */\n")
+                  r.write("Program: " + program.getName() + "\n")
+                  r.write("Language: " + str(program.getLanguage()) + "\n")
+                  r.write("Compiler: " + str(program.getCompiler()) + "\n")
+                  r.write("Total functions: " + str(total) + "\n\n")
 
-                      if result.decompileCompleted():
-                          df = result.getDecompiledFunction()
-                          if df is not None:
-                              c.write(df.getC())
-                              c.write("\n\n")
+                  for index, func in enumerate(functions):
+
+                      if monitor.isCancelled():
+                          break
+
+                      name = func.getName()
+
+                      try:
+
+                          result = decompiler.decompileFunction(
+                              func, 180, monitor
+                          )
+
+                          if result.decompileCompleted():
+
+                              df = result.getDecompiledFunction()
+
+                              if df is not None:
+
+                                  c.write(
+                                      "\n\n/* ================================= */\n"
+                                  )
+                                  c.write("/* FUNCTION: " + name + " */\n")
+                                  c.write("/* ADDRESS: " + str(
+                                      func.getEntryPoint()
+                                  ) + " */\n")
+                                  c.write(
+                                      "/* ================================= */\n\n"
+                                  )
+
+                                  c.write(df.getC())
+                                  c.write("\n")
+
+                                  successful += 1
+
+                                  r.write(
+                                      "[OK] " + name + " | " +
+                                      str(func.getEntryPoint()) + "\n"
+                                  )
+
+                              else:
+                                  failed += 1
+                                  r.write("[FAILED] " + name + "\n")
+
                           else:
                               failed += 1
-                              c.write("/* No decompiled output */\n")
-                      else:
+                              r.write(
+                                  "[FAILED] " + name + " | " +
+                                  str(result.getErrorMessage()) + "\n"
+                              )
+
+                      except Exception as e:
+
                           failed += 1
-                          c.write("/* Decompilation failed */\n")
 
-                      r.write(
-                          func.getName() + " | " +
-                          str(func.getEntryPoint()) + "\n"
-                      )
+                          r.write(
+                              "[ERROR] " + name + " | " + str(e) + "\n"
+                          )
 
-                  r.write("\nTotal functions: " + str(count) + "\n")
-                  r.write("Failed functions: " + str(failed) + "\n")
+                      if index % 100 == 0:
+                          print(
+                              "Progress: " + str(index) +
+                              "/" + str(total)
+                          )
 
-          listing_file = open(listing, "w")
-          code_units = currentProgram.getListing().getCodeUnits(True)
+                  r.write("\nSUMMARY\n")
+                  r.write("Total: " + str(total) + "\n")
+                  r.write("Successful: " + str(successful) + "\n")
+                  r.write("Failed: " + str(failed) + "\n")
 
-          for unit in code_units:
-              listing_file.write(
-                  str(unit.getAddress()) + "  " +
-                  str(unit) + "\n"
-              )
+          with open(listing, "w") as f:
 
-          listing_file.close()
+              code_units = program.getListing().getCodeUnits(True)
+
+              for unit in code_units:
+
+                  f.write(
+                      str(unit.getAddress()) + " | " +
+                      str(unit) + "\n"
+                  )
+
           decompiler.dispose()
 
-          print("Export complete: " + cfile)
-          print("Functions: " + str(count))
-          print("Failed: " + str(failed))
+          print("DECOMPILATION COMPLETE")
+          print("Total:", total)
+          print("Successful:", successful)
+          print("Failed:", failed)
+          print("Output:", cfile)
+
+          if successful == 0 and total > 0:
+              raise Exception("No functions were decompiled")
+
           PY
 
-      - name: Decompile all three libraries
+      - name: Decompile all libraries
+        id: decompile
         run: |
+          set -euo pipefail
+
           mkdir -p output/decompiled
+          mkdir -p output/logs
 
-          for lib in libGTASA.so libsamp.so libSCAnd.so; do
-            echo "Analyzing $lib"
+          for lib in \
+            libGTASA.so \
+            libsamp.so \
+            libSCAnd.so
+          do
 
-            mkdir -p "output/decompiled/$lib"
+            echo "================================="
+            echo "Analyzing: $lib"
+            echo "================================="
+
+            BASE="${lib%.so}"
+
+            DEST="$GITHUB_WORKSPACE/output/decompiled/$BASE"
+
+            mkdir -p "$DEST"
 
             "$GHIDRA_DIR/support/analyzeHeadless" \
               /tmp/ghidra-project \
-              "Project_${lib}" \
-              -import "output/libraries/$lib" \
+              "Project_$BASE" \
+              -import "$GITHUB_WORKSPACE/output/libraries/$lib" \
               -overwrite \
+              -analysisTimeoutPerFile 300 \
               -scriptPath "$GITHUB_WORKSPACE/scripts" \
               -postScript ExportDecomp.py \
-                "$GITHUB_WORKSPACE/output/decompiled/$lib" \
-                "$lib" \
+                "$DEST" \
+                "$BASE" \
               -deleteProject \
-              || echo "WARNING: Analysis failed for $lib"
+              2>&1 | tee "output/logs/${BASE}.log"
+
+            if [ ! -s "$DEST/${BASE}.c" ]; then
+              echo "::error::Decompilation output missing for $lib"
+              exit 1
+            fi
+
+            echo "Successfully exported $BASE"
           done
 
-      - name: Generate library information
+      - name: Generate additional analysis reports
         if: always()
         run: |
           mkdir -p output/reports
 
           for lib in output/libraries/*.so; do
+
+            [ -f "$lib" ] || continue
+
             name=$(basename "$lib")
 
             {
@@ -212,20 +363,71 @@ jobs:
 
             strings -a -n 4 "$lib" \
               > "output/reports/${name}_strings.txt" 2>&1 || true
+
           done
 
-      - name: Package all analysis results
+      - name: Create final ZIP
         if: always()
         run: |
-          cd output
-          zip -qr ../NewLife_Decompiled_Results.zip .
-          cd ..
+          mkdir -p output/final
 
-      - name: Upload analysis ZIP
+          for name in libGTASA libsamp libSCAnd; do
+
+            mkdir -p "output/final/$name"
+
+            if [ -d "output/decompiled/$name" ]; then
+              cp -a "output/decompiled/$name/." \
+                "output/final/$name/"
+            fi
+
+            if [ -f "output/libraries/$name.so" ]; then
+              cp "output/libraries/$name.so" \
+                "output/final/$name/"
+            fi
+
+            if [ -f "output/reports/${name}.so_info.txt" ]; then
+              cp "output/reports/${name}.so_info.txt" \
+                "output/final/$name/"
+            fi
+
+          done
+
+          mkdir -p output/final/Analysis_Logs
+
+          cp -a output/logs/. \
+            output/final/Analysis_Logs/ 2>/dev/null || true
+
+          cd output/final
+
+          zip -qr ../../NewLife_FULL_SOURCE.zip .
+
+          cd ../..
+
+          ls -lh NewLife_FULL_SOURCE.zip
+
+      - name: Upload final ZIP
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: NewLife-Decompiled-Libraries
-          path: NewLife_Decompiled_Results.zip
+          name: NewLife-Full-Decompiled-Source
+          path: NewLife_FULL_SOURCE.zip
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Verify decompilation
+        if: always()
+        run: |
+          echo "Checking generated C files..."
+
+          for name in libGTASA libsamp libSCAnd; do
+
+            file="output/decompiled/$name/$name.c"
+
+            if [ -s "$file" ]; then
+              echo "SUCCESS: $name"
+              wc -l "$file"
+            else
+              echo "NOT COMPLETE: $name"
+            fi
+
+          done
