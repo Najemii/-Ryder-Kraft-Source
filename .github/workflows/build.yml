@@ -1,50 +1,153 @@
-name: Build NewLife MonetLoader APK
+
+name: NewLife Full Source Recovery
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
+  recover:
     runs-on: ubuntu-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      TAG: NL
-      ZIP: NewLife_MonetLoader_source_NO_FILE_HASH_CHECK.zip
+    timeout-minutes: 360
 
     steps:
-      - uses: actions/setup-java@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unzip zip jq curl wget
+
+      - name: Install Java
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
-      - name: Download source from release
+      - name: Download NL Release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "$TAG" -p "$ZIP"
-          unzip -q "$ZIP" -d src
+          mkdir -p input extracted decompiled scripts
 
-      - name: Build, align and sign
+          gh release download NL \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "NewLife_integrity_check_candidates.zip" \
+            --dir input
+
+      - name: Extract files
         run: |
-          curl -L --fail --retry 3 -o apktool.jar \
-            https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar
+          unzip -o input/NewLife_integrity_check_candidates.zip \
+            -d extracted
 
-          if ! gh release download "$TAG" -p test.jks; then
-            keytool -genkeypair -keystore test.jks -alias test \
-              -storepass android -keypass android \
-              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Test"
-            gh release upload "$TAG" test.jks
-          fi
+      - name: Download Ghidra
+        run: |
+          URL=$(curl -fsSL \
+            https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
+            | jq -r '.assets[] |
+              select(.name | endswith("-PUBLIC.zip")) |
+              .browser_download_url' | head -n 1)
 
-          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
-          java -jar apktool.jar b src/resources -o unsigned.apk
-          "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
-          "$BT/apksigner" sign --ks test.jks --ks-key-alias test \
-            --ks-pass pass:android --key-pass pass:android \
-            --out NewLife.apk aligned.apk
-          "$BT/apksigner" verify NewLife.apk
+          test -n "$URL"
+          wget -q "$URL" -O /tmp/ghidra.zip
 
-      - name: Upload APK to release
-        run: gh release upload "$TAG" NewLife.apk --clobber
+          sudo mkdir -p /opt/ghidra
+          sudo unzip -q /tmp/ghidra.zip -d /opt/ghidra
+
+          echo "GHIDRA_DIR=$(find /opt/ghidra -mindepth 1 -maxdepth 1 -type d | head -n 1)" \
+            >> "$GITHUB_ENV"
+
+      - name: Create Ghidra decompiler script
+        run: |
+          cat > scripts/ExportDecompiled.java <<'JAVA'
+          import ghidra.app.decompiler.*;
+          import ghidra.program.model.listing.*;
+          import java.io.*;
+
+          public class ExportDecompiled extends ghidra.app.script.GhidraScript {
+              public void run() throws Exception {
+                  String[] args = getScriptArgs();
+                  if (args.length < 1) return;
+
+                  File dir = new File(args[0]);
+                  dir.mkdirs();
+
+                  File file = new File(dir,
+                      currentProgram.getName() + "_decompiled.c");
+
+                  DecompInterface dec = new DecompInterface();
+                  dec.openProgram(currentProgram);
+
+                  try (PrintWriter out = new PrintWriter(file)) {
+                      out.println("/* Ghidra reconstructed pseudocode */");
+
+                      FunctionIterator it =
+                          currentProgram.getFunctionManager().getFunctions(true);
+
+                      while (it.hasNext() && !monitor.isCancelled()) {
+                          Function f = it.next();
+                          out.println("\n/* " + f.getName() +
+                              " @ " + f.getEntryPoint() + " */");
+
+                          try {
+                              DecompileResults r =
+                                  dec.decompileFunction(f, 60, monitor);
+
+                              if (r.decompileCompleted() &&
+                                  r.getDecompiledFunction() != null) {
+                                  out.println(r.getDecompiledFunction().getC());
+                              } else {
+                                  out.println("/* Decompilation failed */");
+                              }
+                          } catch (Exception e) {
+                              out.println("/* Error: " + e.getMessage() + " */");
+                          }
+                      }
+                  }
+
+                  dec.dispose();
+              }
+          }
+          JAVA
+
+      - name: Decompile all SO libraries
+        run: |
+          find extracted -type f -name "*.so" | while read LIB; do
+            NAME=$(basename "$LIB" .so)
+            SAFE=$(echo "$LIB" | tr '/ ' '__')
+            OUT="$GITHUB_WORKSPACE/decompiled/$SAFE"
+            PROJECT="/tmp/ghidra_$SAFE"
+
+            mkdir -p "$OUT"
+
+            "$GHIDRA_DIR/support/analyzeHeadless" \
+              "$PROJECT" "$NAME" \
+              -import "$GITHUB_WORKSPACE/$LIB" \
+              -scriptPath "$GITHUB_WORKSPACE/scripts" \
+              -postScript ExportDecompiled.java "$OUT" \
+              -analysisTimeoutPerFile 600 \
+              -deleteProject \
+              || echo "WARNING: Analysis failed for $LIB"
+          done
+
+      - name: Generate inventory
+        if: always()
+        run: |
+          find extracted decompiled -type f | sort \
+            > FILE_INVENTORY.txt
+
+      - name: Create final ZIP
+        if: always()
+        run: |
+          zip -qr NewLife_FULL_RECOVERED.zip \
+            extracted decompiled FILE_INVENTORY.txt
+
+      - name: Upload final source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NewLife-Full-Recovered-Source
+          path: NewLife_FULL_RECOVERED.zip
+          retention-days: 30
