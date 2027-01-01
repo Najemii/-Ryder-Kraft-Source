@@ -1,15 +1,7 @@
 name: Build NewLife APK
 
 on:
-  release:
-    types: [published]
-
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag containing newlife.zip"
-        required: true
-        default: "NL"
 
 permissions:
   contents: read
@@ -17,89 +9,42 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    env:
-      APKTOOL_VERSION: "2.11.1"
-
     steps:
-      - name: Set up Java
+      - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
-
-      - name: Install Android build tools
-        run: |
-          yes | sdkmanager --licenses || true
-          sdkmanager "build-tools;35.0.0"
-
-      - name: Download source zip from Release
+      - name: Download project from release NL
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "*.zip" --dir source
-
-      - name: Extract source
-        run: |
-          mkdir -p project
-          unzip -q "$(ls source/*.zip | head -n 1)" -d project
-
-      - name: Find apktool project
-        run: |
-          YML=$(find project -name apktool.yml -type f | head -n 1)
-          if [ -z "$YML" ]; then
-            echo "ERROR: apktool.yml not found in the zip"
-            exit 1
-          fi
-          DIR=$(dirname "$YML")
-          echo "APP_DIR=$DIR" >> "$GITHUB_ENV"
-          echo "-- native lib folders found:"
-          ls -d "$DIR"/lib/*/ 2>/dev/null || echo "  (none found under $DIR/lib)"
-          for abi in armeabi-v7a arm64-v8a; do
-            if [ -f "$DIR/lib/$abi/libsamp.so" ]; then
-              ls -l "$DIR/lib/$abi/libsamp.so"
-            else
-              echo "WARNING: no libsamp.so for $abi (source zip may only target one ABI)"
-            fi
-          done
+          gh release download NL --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --dir dl
+          for z in dl/*.zip; do unzip -q -o "$z" -d src; done
 
       - name: Download apktool
         run: |
-          curl -fL -o apktool.jar \
-            "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
+          curl -fL -o apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar
 
       - name: Build APK
         run: |
-          java -Xmx3g -jar apktool.jar b "$APP_DIR" -o unsigned.apk
-          # keep the service files that the app loads at runtime
-          if [ -d "$APP_DIR/META-INF/services" ]; then
-            (cd "$APP_DIR" && zip -qr "$GITHUB_WORKSPACE/unsigned.apk" META-INF/services)
-          fi
+          YML=$(find src -name apktool.yml | head -n 1)
+          test -n "$YML" || { echo "apktool.yml not found"; exit 1; }
+          java -jar apktool.jar b "$(dirname "$YML")" -o unsigned.apk
 
-      - name: Restore signing key
-        uses: actions/cache@v4
-        with:
-          path: signing.keystore
-          key: newlife-signing-key-v1
-
-      - name: Align and sign APK
+      - name: Align and sign
         run: |
-          BT="$ANDROID_HOME/build-tools/35.0.0"
-          if [ ! -f signing.keystore ]; then
-            keytool -genkeypair -keystore signing.keystore -storepass android -keypass android \
-              -alias newlife -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=NewLife"
-          fi
-          "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
-          "$BT/apksigner" sign --ks signing.keystore --ks-pass pass:android \
-            --ks-key-alias newlife --out NewLife.apk aligned.apk
-          "$BT/apksigner" verify --print-certs NewLife.apk
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          "$BT/zipalign" -f -p 4 unsigned.apk aligned.apk
+          keytool -genkeypair -keystore test.jks -storepass android -keypass android \
+            -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=NewLife"
+          "$BT/apksigner" sign --ks test.jks --ks-pass pass:android --key-pass pass:android \
+            --out NewLife.apk aligned.apk
+          "$BT/apksigner" verify NewLife.apk
 
-      - name: Upload APK artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: NewLife-APK
           path: NewLife.apk
-          if-no-files-found: error
