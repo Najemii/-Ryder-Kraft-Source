@@ -15,17 +15,28 @@ jobs:
     timeout-minutes: 360
 
     steps:
+      # ==========================================
+      # 1. INSTALL DEPENDENCIES
+      # ==========================================
       - name: Install dependencies
         run: |
+          set -e
           sudo apt-get update
-          sudo apt-get install -y unzip zip jq file binutils
+          sudo apt-get install -y \
+            unzip zip jq curl wget file binutils
 
+      # ==========================================
+      # 2. INSTALL JAVA
+      # ==========================================
       - name: Install Java
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
 
+      # ==========================================
+      # 3. DOWNLOAD NEWLIFE RELEASE
+      # ==========================================
       - name: Download NL Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -34,13 +45,23 @@ jobs:
 
           mkdir -p input extracted decompiled scripts
 
+          echo "Downloading NL release..."
+
           gh release download NL \
             --repo "$GITHUB_REPOSITORY" \
             --pattern "NewLife_integrity_check_candidates.zip" \
             --dir input
 
-          test -s input/NewLife_integrity_check_candidates.zip
+          if [ ! -s input/NewLife_integrity_check_candidates.zip ]; then
+            echo "ERROR: Release ZIP not found"
+            exit 1
+          fi
 
+          echo "Download completed"
+
+      # ==========================================
+      # 4. EXTRACT ALL FILES
+      # ==========================================
       - name: Extract files
         run: |
           set -euo pipefail
@@ -48,9 +69,12 @@ jobs:
           unzip -o input/NewLife_integrity_check_candidates.zip \
             -d extracted
 
-          echo "Extracted files:"
+          echo "Extracted file count:"
           find extracted -type f | wc -l
 
+      # ==========================================
+      # 5. DOWNLOAD GHIDRA
+      # ==========================================
       - name: Download Ghidra
         env:
           GH_TOKEN: ${{ github.token }}
@@ -67,24 +91,43 @@ jobs:
             --jq '.tagName')
 
           if [ -z "$GHIDRA_TAG" ]; then
-            echo "ERROR: Could not identify Ghidra release"
+            echo "ERROR: Cannot identify Ghidra release"
             exit 1
           fi
 
           echo "Ghidra release: $GHIDRA_TAG"
 
+          echo "Listing and selecting PUBLIC ZIP..."
+
+          ASSET_NAME=$(gh release view "$GHIDRA_TAG" \
+            --repo NationalSecurityAgency/ghidra \
+            --json assets \
+            --jq '.assets[] |
+              select(.name | test("PUBLIC.*\\.zip$"; "i")) |
+              .name' | head -n 1)
+
+          if [ -z "$ASSET_NAME" ]; then
+            echo "ERROR: No PUBLIC ZIP found"
+
+            gh release view "$GHIDRA_TAG" \
+              --repo NationalSecurityAgency/ghidra \
+              --json assets \
+              --jq '.assets[].name'
+
+            exit 1
+          fi
+
+          echo "Selected: $ASSET_NAME"
+
           gh release download "$GHIDRA_TAG" \
             --repo NationalSecurityAgency/ghidra \
-            --pattern '*-PUBLIC.zip' \
+            --pattern "$ASSET_NAME" \
             --dir /tmp/ghidra-download
 
-          GHIDRA_ZIP=$(find /tmp/ghidra-download \
-            -maxdepth 1 -type f \
-            -name '*-PUBLIC.zip' \
-            -print -quit)
+          GHIDRA_ZIP="/tmp/ghidra-download/$ASSET_NAME"
 
-          if [ -z "$GHIDRA_ZIP" ] || [ ! -s "$GHIDRA_ZIP" ]; then
-            echo "ERROR: Ghidra ZIP was not downloaded"
+          if [ ! -s "$GHIDRA_ZIP" ]; then
+            echo "ERROR: Downloaded ZIP is missing"
             exit 1
           fi
 
@@ -103,10 +146,16 @@ jobs:
 
           echo "GHIDRA_DIR=$GHIDRA_DIR" >> "$GITHUB_ENV"
 
-          test -x "$GHIDRA_DIR/support/analyzeHeadless"
+          if [ ! -x "$GHIDRA_DIR/support/analyzeHeadless" ]; then
+            echo "ERROR: analyzeHeadless not found"
+            exit 1
+          fi
 
           echo "Ghidra installed successfully"
 
+      # ==========================================
+      # 6. CREATE DECOMPILER SCRIPT
+      # ==========================================
       - name: Create Ghidra decompiler script
         run: |
           set -euo pipefail
@@ -164,18 +213,13 @@ jobs:
                           total++;
 
                           out.println();
-                          out.println("/* Function: " +
-                              f.getName() + " */");
-
-                          out.println("/* Address: " +
-                              f.getEntryPoint() + " */");
+                          out.println("/* Function: " + f.getName() + " */");
+                          out.println("/* Address: " + f.getEntryPoint() + " */");
 
                           try {
 
                               DecompileResults result =
-                                  dec.decompileFunction(
-                                      f, 120, monitor
-                                  );
+                                  dec.decompileFunction(f, 120, monitor);
 
                               if (result.decompileCompleted() &&
                                   result.getDecompiledFunction() != null) {
@@ -215,6 +259,9 @@ jobs:
           }
           JAVA
 
+      # ==========================================
+      # 7. DECOMPILE ALL SO LIBRARIES
+      # ==========================================
       - name: Decompile all SO libraries
         run: |
           set -uo pipefail
@@ -257,15 +304,18 @@ jobs:
 
               FAILED=$((FAILED + 1))
 
-              echo "WARNING: Analysis failed: $LIB"
-
               echo "$LIB" >> decompiled/FAILED_LIBRARIES.txt
+
+              echo "WARNING: Analysis failed: $LIB"
 
             fi
 
           done < <(find extracted -type f -name "*.so" -print0)
 
-          echo "Total SO files: $FOUND"
+          echo "=================================="
+          echo "SO RECOVERY SUMMARY"
+          echo "=================================="
+          echo "Total: $FOUND"
           echo "Successful: $SUCCESS"
           echo "Failed: $FAILED"
 
@@ -273,6 +323,9 @@ jobs:
             echo "WARNING: No SO libraries found"
           fi
 
+      # ==========================================
+      # 8. GENERATE FILE INVENTORY
+      # ==========================================
       - name: Generate inventory
         if: always()
         run: |
@@ -282,6 +335,7 @@ jobs:
             echo "NEWLIFE FULL RECOVERY INVENTORY"
             echo "================================"
             echo ""
+
             echo "EXTRACTED FILES:"
             find extracted -type f | sort
 
@@ -289,8 +343,15 @@ jobs:
             echo "DECOMPILED FILES:"
             find decompiled -type f | sort
 
+            echo ""
+            echo "SO LIBRARIES:"
+            find extracted -type f -name "*.so" | sort
+
           } > FILE_INVENTORY.txt
 
+      # ==========================================
+      # 9. CREATE FINAL ZIP
+      # ==========================================
       - name: Create final ZIP
         if: always()
         run: |
@@ -301,9 +362,12 @@ jobs:
             decompiled \
             FILE_INVENTORY.txt
 
-          echo "Final archive:"
+          echo "Final archive created:"
           ls -lh NewLife_FULL_RECOVERED.zip
 
+      # ==========================================
+      # 10. UPLOAD FINAL ARTIFACT
+      # ==========================================
       - name: Upload final source
         if: always()
         uses: actions/upload-artifact@v4
