@@ -12,16 +12,15 @@ on:
         default: "NL"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      APKTOOL_VERSION: "2.11.1"
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
@@ -34,44 +33,67 @@ jobs:
       - name: Install Android build tools
         run: |
           yes | sdkmanager --licenses || true
-          sdkmanager "platform-tools" "build-tools;35.0.0"
+          sdkmanager "build-tools;35.0.0"
 
-      - name: Download newlife.zip from Release
+      - name: Download source zip from Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
-          gh release download "$TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern "newlife.zip" \
-            --dir source
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "*.zip" --dir source
 
       - name: Extract source
         run: |
           mkdir -p project
-          unzip -q source/newlife.zip -d project
+          unzip -q "$(ls source/*.zip | head -n 1)" -d project
 
-      - name: Find Gradle project
-        id: gradle
+      - name: Find apktool project
         run: |
-          FILE=$(find project -name gradlew -type f | head -n 1)
-          if [ -z "$FILE" ]; then
-            echo "ERROR: gradlew not found in newlife.zip"
+          YML=$(find project -name apktool.yml -type f | head -n 1)
+          if [ -z "$YML" ]; then
+            echo "ERROR: apktool.yml not found in the zip"
             exit 1
           fi
-          DIR=$(dirname "$FILE")
-          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
-          chmod +x "$FILE"
+          DIR=$(dirname "$YML")
+          echo "APP_DIR=$DIR" >> "$GITHUB_ENV"
+          for abi in armeabi-v7a arm64-v8a; do
+            ls -l "$DIR/lib/$abi/libsamp.so"
+          done
+
+      - name: Download apktool
+        run: |
+          curl -fL -o apktool.jar \
+            "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
 
       - name: Build APK
-        working-directory: ${{ steps.gradle.outputs.dir }}
         run: |
-          ./gradlew assembleDebug --stacktrace
+          java -Xmx3g -jar apktool.jar b "$APP_DIR" -o unsigned.apk
+          # keep the service files that the app loads at runtime
+          if [ -d "$APP_DIR/META-INF/services" ]; then
+            (cd "$APP_DIR" && zip -qr "$GITHUB_WORKSPACE/unsigned.apk" META-INF/services)
+          fi
+
+      - name: Restore signing key
+        uses: actions/cache@v4
+        with:
+          path: signing.keystore
+          key: newlife-signing-key-v1
+
+      - name: Align and sign APK
+        run: |
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          if [ ! -f signing.keystore ]; then
+            keytool -genkeypair -keystore signing.keystore -storepass android -keypass android \
+              -alias newlife -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=NewLife"
+          fi
+          "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
+          "$BT/apksigner" sign --ks signing.keystore --ks-pass pass:android \
+            --ks-key-alias newlife --out NewLife.apk aligned.apk
+          "$BT/apksigner" verify NewLife.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: NewLife-APK
-          path: |
-            ${{ steps.gradle.outputs.dir }}/**/build/outputs/apk/**/*.apk
+          path: NewLife.apk
           if-no-files-found: error
