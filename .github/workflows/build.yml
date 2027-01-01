@@ -1,299 +1,48 @@
-
-name: Complete APK Source Recovery
+name: Build NewLife MonetLoader APK
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  extract:
-    if: github.event_name == 'workflow_dispatch' || github.event.release.tag_name == 'DDF'
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: NL
+      ZIP: NewLife_MonetLoader_source.zip
 
     steps:
-      - name: Prepare Environment
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            curl unzip zip jq binutils file \
-            openjdk-21-jdk python3
-
-          mkdir -p apk output logs
-          mkdir -p .github/scripts
-
-      - name: Download APK
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download DDF \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern "*.apk" \
-            --dir apk
-
-          test -n "$(find apk -name '*.apk' -print -quit)"
-
-      - name: Install JADX
-        run: |
-          URL=$(curl -fsSL \
-            https://api.github.com/repos/skylot/jadx/releases/latest \
-            | jq -r '.assets[] |
-              select(.name | test("^jadx-[0-9].*\\.zip$")) |
-              .browser_download_url' | head -n 1)
-
-          test -n "$URL"
-          curl -fL "$URL" -o jadx.zip
-
-          mkdir -p tools/jadx
-          unzip -q jadx.zip -d tools/jadx
-          chmod +x tools/jadx/bin/jadx
-
-      - name: Install Apktool
-        run: |
-          URL=$(curl -fsSL \
-            https://api.github.com/repos/iBotPeaches/Apktool/releases/latest \
-            | jq -r '.assets[] |
-              select(.name | test("^apktool_.*\\.jar$")) |
-              .browser_download_url' | head -n 1)
-
-          test -n "$URL"
-          curl -fL "$URL" -o apktool.jar
-
-      - name: Install Ghidra
-        run: |
-          URL=$(curl -fsSL \
-            https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
-            | jq -r '.assets[] |
-              select(.name | test("^ghidra_.*PUBLIC.*\\.zip$")) |
-              .browser_download_url' | head -n 1)
-
-          test -n "$URL"
-          curl -fL "$URL" -o ghidra.zip
-
-          mkdir -p tools/ghidra
-          unzip -q ghidra.zip -d tools/ghidra
-
-          GHIDRA=$(find tools/ghidra \
-            -name analyzeHeadless -type f -print -quit)
-
-          test -n "$GHIDRA"
-          echo "GHIDRA=$GHIDRA" >> "$GITHUB_ENV"
-
-      - name: Create Ghidra Decompiler Script
-        run: |
-          cat > .github/scripts/ExportDecompiled.java <<'JAVA'
-          import ghidra.app.decompiler.*;
-          import ghidra.app.script.GhidraScript;
-          import ghidra.program.model.listing.*;
-          import java.io.*;
-
-          public class ExportDecompiled extends GhidraScript {
-
-              public void run() throws Exception {
-
-                  String[] args = getScriptArgs();
-
-                  if (args.length < 1) {
-                      println("Output directory missing");
-                      return;
-                  }
-
-                  File dir = new File(args[0]);
-                  dir.mkdirs();
-
-                  DecompInterface dc = new DecompInterface();
-                  dc.openProgram(currentProgram);
-
-                  FunctionIterator it =
-                      currentProgram.getFunctionManager()
-                      .getFunctions(true);
-
-                  int ok = 0;
-                  int failed = 0;
-
-                  while (it.hasNext()) {
-                      monitor.checkCancelled();
-
-                      Function fn = it.next();
-
-                      String address =
-                          fn.getEntryPoint().toString();
-
-                      String name =
-                          fn.getName().replaceAll(
-                              "[^a-zA-Z0-9_]", "_");
-
-                      File out = new File(
-                          dir, address + "_" + name + ".c");
-
-                      try {
-                          DecompileResults result =
-                              dc.decompileFunction(
-                                  fn, 120, monitor);
-
-                          if (result.decompileCompleted()
-                              && result.getDecompiledFunction()
-                              != null) {
-
-                              try (PrintWriter writer =
-                                  new PrintWriter(
-                                      new OutputStreamWriter(
-                                          new FileOutputStream(out),
-                                          "UTF-8"))) {
-
-                                  writer.println(
-                                      result.getDecompiledFunction()
-                                      .getC());
-                              }
-
-                              ok++;
-                          } else {
-                              failed++;
-                          }
-
-                      } catch (Exception e) {
-                          failed++;
-                      }
-                  }
-
-                  dc.dispose();
-
-                  println("Exported functions: " + ok);
-                  println("Failed functions: " + failed);
-              }
-          }
-          JAVA
-
-      - name: Extract All APK Files
-        run: |
-          set +e
-
-          for APK in apk/*.apk; do
-            [ -f "$APK" ] || continue
-
-            NAME=$(basename "$APK" .apk)
-            BASE="$PWD/output/$NAME"
-
-            mkdir -p "$BASE/raw"
-            mkdir -p "$BASE/java"
-            mkdir -p "$BASE/resources"
-            mkdir -p "$BASE/native/original"
-            mkdir -p "$BASE/native/decompiled"
-
-            echo "Processing $NAME"
-
-            # Preserve original APK contents
-            unzip -oq "$APK" -d "$BASE/raw"
-
-            # Extract DEX files
-            mkdir -p "$BASE/dex"
-            cp "$BASE"/raw/classes*.dex "$BASE/dex/" 2>/dev/null
-
-            # Extract Java
-            tools/jadx/bin/jadx \
-              --show-bad-code \
-              --threads-count 2 \
-              -d "$BASE/java" \
-              "$APK" \
-              > "$BASE/jadx.log" 2>&1
-
-            echo "JADX exit: $?" >> "$BASE/REPORT.txt"
-
-            # Decode resources and Smali
-            java -jar apktool.jar d -f \
-              "$APK" \
-              -o "$BASE/resources" \
-              > "$BASE/apktool.log" 2>&1
-
-            echo "Apktool exit: $?" >> "$BASE/REPORT.txt"
-
-            # Preserve native libraries
-            cp -r "$BASE/raw/lib/." \
-              "$BASE/native/original/" 2>/dev/null
-
-            # Analyze native libraries
-            find "$BASE/native/original" \
-              -type f -name '*.so' -print0 |
-            while IFS= read -r -d '' LIB; do
-
-              REL="${LIB#"$BASE/native/original/"}"
-              SAFE=$(echo "$REL" | tr '/ ' '__')
-              DEST="$BASE/native/decompiled/$SAFE"
-
-              mkdir -p "$DEST"
-
-              file "$LIB" > "$DEST/file-info.txt" 2>&1
-              readelf -h -l -S -d -s "$LIB" \
-                > "$DEST/elf-info.txt" 2>&1
-
-              nm -D -C "$LIB" \
-                > "$DEST/symbols.txt" 2>&1
-
-              strings -a "$LIB" \
-                > "$DEST/strings.txt" 2>&1
-
-              PROJECT="project_$SAFE"
-
-              "$GHIDRA" \
-                "$PWD/output/ghidra-projects" \
-                "$PROJECT" \
-                -import "$LIB" \
-                -scriptPath "$PWD/.github/scripts" \
-                -postScript ExportDecompiled.java "$DEST" \
-                -deleteProject \
-                > "$DEST/ghidra.log" 2>&1
-
-              echo "Ghidra exit: $?" \
-                >> "$DEST/ghidra.log"
-
-            done
-
-            echo "Finished $NAME"
-
-          done
-
-      - name: Generate Reports
-        if: always()
-        run: |
-          find output -type f \
-            | sort > output/ALL_FILES.txt
-
-          {
-            echo "APK SOURCE RECOVERY REPORT"
-            echo "=========================="
-            echo "APK count: $(find apk -name '*.apk' | wc -l)"
-            echo "Java files: $(find output -name '*.java' | wc -l)"
-            echo "DEX files: $(find output -name '*.dex' | wc -l)"
-            echo "SO libraries: $(find output -name '*.so' | wc -l)"
-            echo "C files: $(find output -name '*.c' | wc -l)"
-            echo "XML files: $(find output -name '*.xml' | wc -l)"
-          } > output/REPORT.txt
-
-      - name: Create Complete Archive
-        if: always()
-        run: |
-          zip -qr source-recovered.zip output
-          test -f source-recovered.zip
-
-      - name: Upload to Release
-        if: github.event_name == 'release'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload DDF \
-            source-recovered.zip \
-            --repo "$GITHUB_REPOSITORY" \
-            --clobber
-
-      - name: Upload Extraction Artifact
-        if: always()
-        uses: actions/upload-artifact@v4
+      - uses: actions/setup-java@v4
         with:
-          name: Complete-APK-Source
-          path: source-recovered.zip
-          if-no-files-found: warn
-          retention-days: 30
+          distribution: temurin
+          java-version: '17'
+
+      - name: Download source from release
+        run: |
+          gh release download "$TAG" -p "$ZIP"
+          unzip -q "$ZIP" -d src
+
+      - name: Build, align and sign
+        run: |
+          curl -L --fail --retry 3 -o apktool.jar \
+            https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar
+          if ! gh release download "$TAG" -p test.jks; then
+            keytool -genkeypair -keystore test.jks -alias test \
+              -storepass android -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Test"
+            gh release upload "$TAG" test.jks
+          fi
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          java -jar apktool.jar b src/resources -o unsigned.apk
+          "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
+          "$BT/apksigner" sign --ks test.jks --ks-key-alias test \
+            --ks-pass pass:android --key-pass pass:android \
+            --out NewLife.apk aligned.apk
+          "$BT/apksigner" verify NewLife.apk
+
+      - name: Upload APK to release
+        run: gh release upload "$TAG" NewLife.apk --clobber
