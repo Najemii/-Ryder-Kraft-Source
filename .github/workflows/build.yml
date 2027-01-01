@@ -1,159 +1,78 @@
 
-name: APK Full Source Extraction
+name: Advanced APK Source Extraction
 
 on:
-  workflow_dispatch:
-    inputs:
-      release_tag:
-        description: "Release tag (leave empty for latest)"
-        required: false
-        type: string
+  release:
+    types: [published]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   extract:
+    if: github.event.release.tag_name == 'DDF'
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Setup Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Install Tools
+      - name: Install Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y apktool unzip jq curl
+          sudo apt-get install -y apktool unzip zip jq curl binutils file openjdk-21-jdk
 
-      - name: Download JADX
-        run: |
-          mkdir -p tools
-          URL=$(curl -fsSL \
-            https://api.github.com/repos/skylot/jadx/releases/latest \
-            | jq -r '.assets[]
-              | select(.name | test("^jadx-[0-9].*\\.zip$"))
-              | .browser_download_url' | head -n 1)
-
-          if [ -z "$URL" ]; then
-            echo "JADX download URL not found"
-            exit 1
-          fi
-
-          curl -fL "$URL" -o tools/jadx.zip
-          unzip -q tools/jadx.zip -d tools/jadx
-
-          JADX=$(find tools/jadx -type f \
-            -path '*/bin/jadx' -print -quit)
-
-          if [ -z "$JADX" ]; then
-            echo "JADX executable not found"
-            exit 1
-          fi
-
-          chmod +x "$JADX"
-          echo "JADX=$JADX" >> "$GITHUB_ENV"
-
-      - name: Find or Download APK
+      - name: Download APK
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p input output
+          mkdir -p apk output
+          gh release download DDF \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "*.apk" \
+            --dir apk
 
-          mapfile -t APKS < <(
-            find . -type f -iname "*.apk" \
-              -not -path "./.git/*" \
-              -not -path "./tools/*" | sort
-          )
-
-          if [ ${#APKS[@]} -eq 0 ]; then
-            echo "No local APK found. Downloading from GitHub Release."
-
-            if [ -n "$RELEASE_TAG" ]; then
-              gh release download "$RELEASE_TAG" \
-                --repo "$GITHUB_REPOSITORY" \
-                --pattern "*.apk" \
-                --dir input
-            else
-              gh release download \
-                --repo "$GITHUB_REPOSITORY" \
-                --pattern "*.apk" \
-                --dir input
-            fi
-
-            mapfile -t APKS < <(
-              find input -type f -iname "*.apk" | sort
-            )
-          fi
-
-          if [ ${#APKS[@]} -eq 0 ]; then
-            echo "ERROR: No APK files found."
-            exit 1
-          fi
-
-          printf '%s\n' "${APKS[@]}" > /tmp/apk-list.txt
-
-      - name: Extract APK Sources
+      - name: Install JADX
         run: |
-          mkdir -p output
+          URL=$(curl -fsSL https://api.github.com/repos/skylot/jadx/releases/latest \
+            | jq -r '.assets[] | select(.name | test("^jadx-[0-9].*\\.zip$")) | .browser_download_url' \
+            | head -n 1)
+          curl -fL "$URL" -o jadx.zip
+          mkdir jadx
+          unzip -q jadx.zip -d jadx
+          chmod +x jadx/bin/jadx
 
-          while IFS= read -r APK; do
-            [ -z "$APK" ] && continue
+      - name: Extract APK
+        run: |
+          APK=$(find apk -name '*.apk' -print -quit)
+          test -n "$APK"
+          apktool d -f "$APK" -o output/resources
+          jadx/bin/jadx --show-bad-code -d output/java "$APK"
 
-            NAME=$(basename "$APK" .apk)
-            DEST="output/$NAME"
+      - name: Extract Native Libraries
+        run: |
+          APK=$(find apk -name '*.apk' -print -quit)
+          mkdir -p output/native/original output/native/reports
+          unzip -oq "$APK" 'lib/*' -d output/native/original
 
-            mkdir -p "$DEST"
+          find output/native/original -name '*.so' -print0 |
+          while IFS= read -r -d '' LIB; do
+            NAME=$(basename "$LIB")
+            DIR="output/native/reports/$NAME"
+            mkdir -p "$DIR"
 
-            echo "================================"
-            echo "Processing: $APK"
-            echo "================================"
+            file "$LIB" > "$DIR/file-info.txt"
+            readelf -h -l -S -d -s "$LIB" > "$DIR/elf-info.txt" 2>&1 || true
+            nm -D -C "$LIB" > "$DIR/symbols.txt" 2>&1 || true
+            strings -a "$LIB" > "$DIR/strings.txt" 2>&1 || true
+          done
 
-            # APKTool: Resources, XML and Smali
-            mkdir -p "$DEST/apktool"
+      - name: Package Results
+        run: |
+          cd output
+          zip -qr ../source-extracted.zip .
 
-            set +e
-            apktool d -f "$APK" \
-              -o "$DEST/apktool" \
-              2>&1 | tee "$DEST/apktool.log"
-
-            APKTOOL_STATUS=${PIPESTATUS[0]}
-
-            # JADX: Decompiled Java source
-            mkdir -p "$DEST/jadx"
-
-            "$JADX" \
-              --show-bad-code \
-              --deobf \
-              -d "$DEST/jadx" \
-              "$APK" \
-              2>&1 | tee "$DEST/jadx.log"
-
-            JADX_STATUS=${PIPESTATUS[0]}
-            set -e
-
-            echo "APKTool exit code: $APKTOOL_STATUS" \
-              > "$DEST/status.txt"
-
-            echo "JADX exit code: $JADX_STATUS" \
-              >> "$DEST/status.txt"
-
-            echo "Finished: $NAME"
-
-          done < /tmp/apk-list.txt
-
-      - name: Save Extracted Sources
-        uses: actions/upload-artifact@v4
-        with:
-          name: APK-Full-Source-Extraction
-          path: output/
-          compression-level: 6
-          if-no-files-found: error
-          retention-days: 30
+      - name: Upload to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload DDF source-extracted.zip \
+            --repo "$GITHUB_REPOSITORY" --clobber
