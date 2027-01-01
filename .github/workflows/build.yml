@@ -1,378 +1,231 @@
 
-name: NewLife Full Source Recovery
+name: NewLife - Decompile Native Libraries
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
+  push:
+    tags:
+      - "NL"
 
 permissions:
   contents: read
 
 jobs:
-  recover:
+  decompile:
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
     steps:
-      # ==========================================
-      # 1. INSTALL DEPENDENCIES
-      # ==========================================
-      - name: Install dependencies
-        run: |
-          set -e
-          sudo apt-get update
-          sudo apt-get install -y \
-            unzip zip jq curl wget file binutils
-
-      # ==========================================
-      # 2. INSTALL JAVA
-      # ==========================================
       - name: Install Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: "21"
 
-      # ==========================================
-      # 3. DOWNLOAD NEWLIFE RELEASE
-      # ==========================================
-      - name: Download NL Release
+      - name: Download ZIP from Release NL
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-
-          mkdir -p input extracted decompiled scripts
-
-          echo "Downloading NL release..."
-
+          mkdir -p input extracted output
           gh release download NL \
             --repo "$GITHUB_REPOSITORY" \
-            --pattern "NewLife_integrity_check_candidates.zip" \
+            --pattern "*.zip" \
             --dir input
 
-          if [ ! -s input/NewLife_integrity_check_candidates.zip ]; then
-            echo "ERROR: Release ZIP not found"
-            exit 1
-          fi
+          echo "Downloaded release files:"
+          ls -lh input
 
-          echo "Download completed"
-
-      # ==========================================
-      # 4. EXTRACT ALL FILES
-      # ==========================================
-      - name: Extract files
+      - name: Extract all ZIP files
         run: |
-          set -euo pipefail
+          for file in input/*.zip; do
+            [ -f "$file" ] || continue
+            name=$(basename "$file" .zip)
+            mkdir -p "extracted/$name"
+            unzip -o "$file" -d "extracted/$name"
+          done
 
-          unzip -o input/NewLife_integrity_check_candidates.zip \
-            -d extracted
-
-          echo "Extracted file count:"
-          find extracted -type f | wc -l
-
-      # ==========================================
-      # 5. DOWNLOAD GHIDRA
-      # ==========================================
-      - name: Download Ghidra
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Find the three native libraries
         run: |
-          set -euo pipefail
+          mkdir -p output/libraries
 
-          mkdir -p /tmp/ghidra-download /opt/ghidra
+          for lib in libGTASA.so libsamp.so libSCAnd.so; do
+            found=$(find extracted -type f -name "$lib" | head -n 1)
 
-          echo "Getting latest Ghidra release..."
-
-          GHIDRA_TAG=$(gh release view \
-            --repo NationalSecurityAgency/ghidra \
-            --json tagName \
-            --jq '.tagName')
-
-          if [ -z "$GHIDRA_TAG" ]; then
-            echo "ERROR: Cannot identify Ghidra release"
-            exit 1
-          fi
-
-          echo "Ghidra release: $GHIDRA_TAG"
-
-          echo "Listing and selecting PUBLIC ZIP..."
-
-          ASSET_NAME=$(gh release view "$GHIDRA_TAG" \
-            --repo NationalSecurityAgency/ghidra \
-            --json assets \
-            --jq '.assets[] |
-              select(.name | test("PUBLIC.*\\.zip$"; "i")) |
-              .name' | head -n 1)
-
-          if [ -z "$ASSET_NAME" ]; then
-            echo "ERROR: No PUBLIC ZIP found"
-
-            gh release view "$GHIDRA_TAG" \
-              --repo NationalSecurityAgency/ghidra \
-              --json assets \
-              --jq '.assets[].name'
-
-            exit 1
-          fi
-
-          echo "Selected: $ASSET_NAME"
-
-          gh release download "$GHIDRA_TAG" \
-            --repo NationalSecurityAgency/ghidra \
-            --pattern "$ASSET_NAME" \
-            --dir /tmp/ghidra-download
-
-          GHIDRA_ZIP="/tmp/ghidra-download/$ASSET_NAME"
-
-          if [ ! -s "$GHIDRA_ZIP" ]; then
-            echo "ERROR: Downloaded ZIP is missing"
-            exit 1
-          fi
-
-          echo "Extracting Ghidra..."
-
-          sudo unzip -q "$GHIDRA_ZIP" -d /opt/ghidra
-
-          GHIDRA_DIR=$(find /opt/ghidra \
-            -mindepth 1 -maxdepth 1 \
-            -type d -print -quit)
-
-          if [ -z "$GHIDRA_DIR" ]; then
-            echo "ERROR: Ghidra directory not found"
-            exit 1
-          fi
-
-          echo "GHIDRA_DIR=$GHIDRA_DIR" >> "$GITHUB_ENV"
-
-          if [ ! -x "$GHIDRA_DIR/support/analyzeHeadless" ]; then
-            echo "ERROR: analyzeHeadless not found"
-            exit 1
-          fi
-
-          echo "Ghidra installed successfully"
-
-      # ==========================================
-      # 6. CREATE DECOMPILER SCRIPT
-      # ==========================================
-      - name: Create Ghidra decompiler script
-        run: |
-          set -euo pipefail
-
-          cat > scripts/ExportDecompiled.java <<'JAVA'
-          import ghidra.app.decompiler.*;
-          import ghidra.program.model.listing.*;
-          import java.io.*;
-
-          public class ExportDecompiled extends ghidra.app.script.GhidraScript {
-
-              public void run() throws Exception {
-
-                  String[] args = getScriptArgs();
-
-                  if (args.length < 1) {
-                      println("Missing output directory");
-                      return;
-                  }
-
-                  File dir = new File(args[0]);
-                  dir.mkdirs();
-
-                  File output = new File(
-                      dir,
-                      currentProgram.getName() + "_decompiled.c"
-                  );
-
-                  DecompInterface dec = new DecompInterface();
-
-                  if (!dec.openProgram(currentProgram)) {
-                      println("Could not open program");
-                      dec.dispose();
-                      return;
-                  }
-
-                  int total = 0;
-                  int success = 0;
-
-                  try (PrintWriter out = new PrintWriter(
-                      new BufferedWriter(new FileWriter(output)))) {
-
-                      out.println("/*");
-                      out.println(" Ghidra reconstructed pseudocode");
-                      out.println(" NOT original source code");
-                      out.println("*/");
-
-                      FunctionIterator it =
-                          currentProgram.getFunctionManager()
-                          .getFunctions(true);
-
-                      while (it.hasNext() && !monitor.isCancelled()) {
-
-                          Function f = it.next();
-                          total++;
-
-                          out.println();
-                          out.println("/* Function: " + f.getName() + " */");
-                          out.println("/* Address: " + f.getEntryPoint() + " */");
-
-                          try {
-
-                              DecompileResults result =
-                                  dec.decompileFunction(f, 120, monitor);
-
-                              if (result.decompileCompleted() &&
-                                  result.getDecompiledFunction() != null) {
-
-                                  out.println(
-                                      result.getDecompiledFunction().getC()
-                                  );
-
-                                  success++;
-
-                              } else {
-
-                                  out.println(
-                                      "/* Decompilation failed */"
-                                  );
-                              }
-
-                          } catch (Exception e) {
-
-                              out.println(
-                                  "/* Error: " + e.getMessage() + " */"
-                              );
-                          }
-                      }
-
-                      out.println();
-                      out.println("/* Total functions: " + total + " */");
-                      out.println("/* Decompiled: " + success + " */");
-                  }
-
-                  dec.dispose();
-
-                  println("Functions found: " + total);
-                  println("Functions decompiled: " + success);
-                  println("Output: " + output.getAbsolutePath());
-              }
-          }
-          JAVA
-
-      # ==========================================
-      # 7. DECOMPILE ALL SO LIBRARIES
-      # ==========================================
-      - name: Decompile all SO libraries
-        run: |
-          set -uo pipefail
-
-          mkdir -p decompiled
-
-          FOUND=0
-          SUCCESS=0
-          FAILED=0
-
-          while IFS= read -r -d '' LIB; do
-
-            FOUND=$((FOUND + 1))
-
-            NAME=$(basename "$LIB" .so)
-            SAFE=$(echo "$LIB" | tr '/ ' '__')
-
-            OUT="$GITHUB_WORKSPACE/decompiled/$SAFE"
-            PROJECT="/tmp/ghidra_$SAFE"
-
-            mkdir -p "$OUT"
-
-            echo "=================================="
-            echo "Analyzing: $LIB"
-            echo "=================================="
-
-            file "$LIB" > "$OUT/binary_info.txt" || true
-
-            if "$GHIDRA_DIR/support/analyzeHeadless" \
-              "$PROJECT" "$NAME" \
-              -import "$GITHUB_WORKSPACE/$LIB" \
-              -scriptPath "$GITHUB_WORKSPACE/scripts" \
-              -postScript ExportDecompiled.java "$OUT" \
-              -analysisTimeoutPerFile 600 \
-              -deleteProject; then
-
-              SUCCESS=$((SUCCESS + 1))
-
-            else
-
-              FAILED=$((FAILED + 1))
-
-              echo "$LIB" >> decompiled/FAILED_LIBRARIES.txt
-
-              echo "WARNING: Analysis failed: $LIB"
-
+            if [ -z "$found" ]; then
+              echo "::error::Missing library: $lib"
+              exit 1
             fi
 
-          done < <(find extracted -type f -name "*.so" -print0)
+            cp "$found" "output/libraries/$lib"
+            echo "Found: $found"
+          done
 
-          echo "=================================="
-          echo "SO RECOVERY SUMMARY"
-          echo "=================================="
-          echo "Total: $FOUND"
-          echo "Successful: $SUCCESS"
-          echo "Failed: $FAILED"
+      - name: Download latest Ghidra
+        run: |
+          URL=$(curl -fsSL \
+            https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
+            | jq -r '.assets[]
+              | select(.name | test("PUBLIC.*\\.zip$"; "i"))
+              | .browser_download_url' | head -n 1)
 
-          if [ "$FOUND" -eq 0 ]; then
-            echo "WARNING: No SO libraries found"
+          if [ -z "$URL" ] || [ "$URL" = "null" ]; then
+            echo "::error::Could not find Ghidra release ZIP"
+            exit 1
           fi
 
-      # ==========================================
-      # 8. GENERATE FILE INVENTORY
-      # ==========================================
-      - name: Generate inventory
+          curl -fL "$URL" -o /tmp/ghidra.zip
+          mkdir -p /opt/ghidra
+          unzip -q /tmp/ghidra.zip -d /opt/ghidra
+
+          GHIDRA_DIR=$(find /opt/ghidra -maxdepth 1 -type d \
+            -name "ghidra_*" | head -n 1)
+
+          echo "GHIDRA_DIR=$GHIDRA_DIR" >> "$GITHUB_ENV"
+          test -x "$GHIDRA_DIR/support/analyzeHeadless"
+
+      - name: Create Ghidra decompiler script
+        run: |
+          mkdir -p scripts
+
+          cat > scripts/ExportDecomp.py <<'PY'
+          #@category NewLife.Analysis
+
+          import os
+
+          args = getScriptArgs()
+          outdir = args[0]
+          basename = args[1]
+
+          if not os.path.exists(outdir):
+              os.makedirs(outdir)
+
+          cfile = os.path.join(outdir, basename + ".c")
+          report = os.path.join(outdir, basename + "_report.txt")
+          listing = os.path.join(outdir, basename + "_disassembly.txt")
+
+          decompiler = ghidra.app.decompiler.DecompInterface()
+          decompiler.openProgram(currentProgram)
+
+          fm = currentProgram.getFunctionManager()
+          functions = fm.getFunctions(True)
+
+          count = 0
+          failed = 0
+
+          with open(cfile, "w") as c:
+              c.write("/* Ghidra decompiled pseudocode */\n")
+              c.write("/* Not the original source code */\n\n")
+
+              with open(report, "w") as r:
+                  r.write("Program: " + currentProgram.getName() + "\n")
+                  r.write("Language: " + str(currentProgram.getLanguage()) + "\n\n")
+
+                  for func in functions:
+                      count += 1
+                      result = decompiler.decompileFunction(
+                          func, 120, monitor
+                      )
+
+                      c.write("\n/* Function: " +
+                              func.getName() + " */\n")
+
+                      if result.decompileCompleted():
+                          df = result.getDecompiledFunction()
+                          if df is not None:
+                              c.write(df.getC())
+                              c.write("\n\n")
+                          else:
+                              failed += 1
+                              c.write("/* No decompiled output */\n")
+                      else:
+                          failed += 1
+                          c.write("/* Decompilation failed */\n")
+
+                      r.write(
+                          func.getName() + " | " +
+                          str(func.getEntryPoint()) + "\n"
+                      )
+
+                  r.write("\nTotal functions: " + str(count) + "\n")
+                  r.write("Failed functions: " + str(failed) + "\n")
+
+          listing_file = open(listing, "w")
+          code_units = currentProgram.getListing().getCodeUnits(True)
+
+          for unit in code_units:
+              listing_file.write(
+                  str(unit.getAddress()) + "  " +
+                  str(unit) + "\n"
+              )
+
+          listing_file.close()
+          decompiler.dispose()
+
+          print("Export complete: " + cfile)
+          print("Functions: " + str(count))
+          print("Failed: " + str(failed))
+          PY
+
+      - name: Decompile all three libraries
+        run: |
+          mkdir -p output/decompiled
+
+          for lib in libGTASA.so libsamp.so libSCAnd.so; do
+            echo "Analyzing $lib"
+
+            mkdir -p "output/decompiled/$lib"
+
+            "$GHIDRA_DIR/support/analyzeHeadless" \
+              /tmp/ghidra-project \
+              "Project_${lib}" \
+              -import "output/libraries/$lib" \
+              -overwrite \
+              -scriptPath "$GITHUB_WORKSPACE/scripts" \
+              -postScript ExportDecomp.py \
+                "$GITHUB_WORKSPACE/output/decompiled/$lib" \
+                "$lib" \
+              -deleteProject \
+              || echo "WARNING: Analysis failed for $lib"
+          done
+
+      - name: Generate library information
         if: always()
         run: |
-          set -euo pipefail
+          mkdir -p output/reports
 
-          {
-            echo "NEWLIFE FULL RECOVERY INVENTORY"
-            echo "================================"
-            echo ""
+          for lib in output/libraries/*.so; do
+            name=$(basename "$lib")
 
-            echo "EXTRACTED FILES:"
-            find extracted -type f | sort
+            {
+              echo "Library: $name"
+              echo
+              file "$lib"
+              echo
+              sha256sum "$lib"
+            } > "output/reports/${name}_info.txt"
 
-            echo ""
-            echo "DECOMPILED FILES:"
-            find decompiled -type f | sort
+            readelf -h "$lib" \
+              > "output/reports/${name}_elf_header.txt" 2>&1 || true
 
-            echo ""
-            echo "SO LIBRARIES:"
-            find extracted -type f -name "*.so" | sort
+            readelf -Ws "$lib" \
+              > "output/reports/${name}_symbols.txt" 2>&1 || true
 
-          } > FILE_INVENTORY.txt
+            strings -a -n 4 "$lib" \
+              > "output/reports/${name}_strings.txt" 2>&1 || true
+          done
 
-      # ==========================================
-      # 9. CREATE FINAL ZIP
-      # ==========================================
-      - name: Create final ZIP
+      - name: Package all analysis results
         if: always()
         run: |
-          set -euo pipefail
+          cd output
+          zip -qr ../NewLife_Decompiled_Results.zip .
+          cd ..
 
-          zip -qr NewLife_FULL_RECOVERED.zip \
-            extracted \
-            decompiled \
-            FILE_INVENTORY.txt
-
-          echo "Final archive created:"
-          ls -lh NewLife_FULL_RECOVERED.zip
-
-      # ==========================================
-      # 10. UPLOAD FINAL ARTIFACT
-      # ==========================================
-      - name: Upload final source
+      - name: Upload analysis ZIP
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: NewLife-Full-Recovered-Source
-          path: NewLife_FULL_RECOVERED.zip
-          retention-days: 30
+          name: NewLife-Decompiled-Libraries
+          path: NewLife_Decompiled_Results.zip
           if-no-files-found: warn
+          retention-days: 30
