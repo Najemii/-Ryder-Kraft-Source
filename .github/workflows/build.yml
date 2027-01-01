@@ -1,469 +1,77 @@
-
-name: NewLife - Full Native Library Decompilation
+name: Build NewLife APK
 
 on:
+  release:
+    types: [published]
+
   workflow_dispatch:
-  push:
-    tags:
-      - "NL"
+    inputs:
+      tag:
+        description: "Release tag containing newlife.zip"
+        required: true
+        default: "NL"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  decompile:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Java
+      - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "17"
 
-      - name: Install dependencies
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android build tools
         run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y curl jq unzip binutils file
+          yes | sdkmanager --licenses || true
+          sdkmanager "platform-tools" "build-tools;35.0.0"
 
-      - name: Download NL Release
+      - name: Download newlife.zip from Release
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
-          set -euo pipefail
-
-          mkdir -p input extracted output
-
-          gh release download NL \
+          gh release download "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --pattern "*.zip" \
-            --dir input
+            --pattern "newlife.zip" \
+            --dir source
 
-          if ! find input -name "*.zip" -type f | grep -q .; then
-            echo "::error::No ZIP found in NL release"
+      - name: Extract source
+        run: |
+          mkdir -p project
+          unzip -q source/newlife.zip -d project
+
+      - name: Find Gradle project
+        id: gradle
+        run: |
+          FILE=$(find project -name gradlew -type f | head -n 1)
+          if [ -z "$FILE" ]; then
+            echo "ERROR: gradlew not found in newlife.zip"
             exit 1
           fi
+          DIR=$(dirname "$FILE")
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          chmod +x "$FILE"
 
-          echo "Downloaded archives:"
-          ls -lh input
-
-      - name: Extract archives
+      - name: Build APK
+        working-directory: ${{ steps.gradle.outputs.dir }}
         run: |
-          set -euo pipefail
+          ./gradlew assembleDebug --stacktrace
 
-          for archive in input/*.zip; do
-            [ -f "$archive" ] || continue
-
-            name=$(basename "$archive" .zip)
-
-            mkdir -p "extracted/$name"
-
-            unzip -oq "$archive" -d "extracted/$name"
-          done
-
-      - name: Locate native libraries
-        run: |
-          set -euo pipefail
-
-          mkdir -p output/libraries
-
-          for lib in libGTASA.so libsamp.so libSCAnd.so; do
-
-            mapfile -t matches < <(
-              find extracted -type f -name "$lib"
-            )
-
-            if [ "${#matches[@]}" -eq 0 ]; then
-              echo "::error::Missing library: $lib"
-              exit 1
-            fi
-
-            if [ "${#matches[@]}" -gt 1 ]; then
-              echo "::error::Multiple copies found: $lib"
-              exit 1
-            fi
-
-            cp "${matches[0]}" "output/libraries/$lib"
-
-            echo "FOUND: $lib"
-            file "output/libraries/$lib"
-
-          done
-
-      - name: Download Ghidra
-        run: |
-          set -euo pipefail
-
-          API="https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest"
-
-          URL=$(curl -fsSL "$API" |
-            jq -r '
-              [.assets[]
-              | select(.name | test("PUBLIC.*\\.zip$"; "i"))
-              | .browser_download_url][0] // empty
-            ')
-
-          if [ -z "$URL" ]; then
-            echo "::error::Ghidra download URL not found"
-            exit 1
-          fi
-
-          curl -fL "$URL" -o /tmp/ghidra.zip
-
-          mkdir -p /opt/ghidra
-
-          unzip -q /tmp/ghidra.zip -d /opt/ghidra
-
-          GHIDRA_DIR=$(find /opt/ghidra \
-            -maxdepth 1 -type d \
-            -name "ghidra_*" | head -n 1)
-
-          if [ -z "$GHIDRA_DIR" ]; then
-            echo "::error::Ghidra installation failed"
-            exit 1
-          fi
-
-          echo "GHIDRA_DIR=$GHIDRA_DIR" >> "$GITHUB_ENV"
-
-          test -x "$GHIDRA_DIR/support/analyzeHeadless"
-
-          echo "Ghidra ready: $GHIDRA_DIR"
-
-      - name: Create Java decompiler script
-        run: |
-          set -euo pipefail
-
-          mkdir -p scripts
-
-          cat > scripts/ExportDecomp.java <<'JAVA'
-          // ExportDecomp.java
-
-          import ghidra.app.script.GhidraScript;
-          import ghidra.app.decompiler.DecompInterface;
-          import ghidra.app.decompiler.DecompileResults;
-          import ghidra.program.model.listing.Function;
-          import ghidra.program.model.listing.FunctionIterator;
-          import ghidra.program.model.listing.CodeUnitIterator;
-          import ghidra.program.model.listing.CodeUnit;
-
-          import java.io.File;
-          import java.io.PrintWriter;
-
-          public class ExportDecomp extends GhidraScript {
-
-              @Override
-              public void run() throws Exception {
-
-                  String[] args = getScriptArgs();
-
-                  if (args.length < 2) {
-                      throw new Exception("Missing script arguments");
-                  }
-
-                  String outdir = args[0];
-                  String basename = args[1];
-
-                  File folder = new File(outdir);
-
-                  if (!folder.exists() && !folder.mkdirs()) {
-                      throw new Exception("Cannot create output directory");
-                  }
-
-                  File cfile = new File(
-                      folder, basename + ".c"
-                  );
-
-                  File report = new File(
-                      folder, basename + "_report.txt"
-                  );
-
-                  File listing = new File(
-                      folder, basename + "_disassembly.txt"
-                  );
-
-                  DecompInterface decompiler = new DecompInterface();
-
-                  int total = 0;
-                  int success = 0;
-                  int failed = 0;
-
-                  if (!decompiler.openProgram(currentProgram)) {
-                      throw new Exception("Cannot open program in decompiler");
-                  }
-
-                  try {
-
-                      FunctionIterator functions =
-                          currentProgram.getFunctionManager().getFunctions(true);
-
-                      try (
-                          PrintWriter c = new PrintWriter(cfile);
-                          PrintWriter r = new PrintWriter(report)
-                      ) {
-
-                          c.println("/* NEWLIFE DECOMPILED PSEUDOCODE */");
-                          c.println("/* Generated by Ghidra */");
-                          c.println("/* NOT original source code */");
-                          c.println();
-                          c.println("/* Program: " + currentProgram.getName() + " */");
-
-                          r.println("NEWLIFE ANALYSIS REPORT");
-                          r.println("=======================");
-                          r.println("Program: " + currentProgram.getName());
-                          r.println("Language: " + currentProgram.getLanguage());
-                          r.println();
-
-                          while (functions.hasNext()) {
-
-                              if (monitor.isCancelled()) {
-                                  break;
-                              }
-
-                              Function function = functions.next();
-
-                              total++;
-
-                              String name = function.getName();
-                              String address = function.getEntryPoint().toString();
-
-                              try {
-
-                                  DecompileResults result =
-                                      decompiler.decompileFunction(
-                                          function, 180, monitor
-                                      );
-
-                                  if (result.decompileCompleted()
-                                      && result.getDecompiledFunction() != null) {
-
-                                      c.println();
-                                      c.println("/* FUNCTION: " + name + " */");
-                                      c.println("/* ADDRESS: " + address + " */");
-                                      c.println(
-                                          result.getDecompiledFunction().getC()
-                                      );
-
-                                      success++;
-
-                                      r.println(
-                                          "[OK] " + name + " | " + address
-                                      );
-
-                                  } else {
-
-                                      failed++;
-
-                                      r.println(
-                                          "[FAILED] " + name + " | " +
-                                          result.getErrorMessage()
-                                      );
-                                  }
-
-                              } catch (Exception e) {
-
-                                  failed++;
-
-                                  r.println(
-                                      "[ERROR] " + name + " | " + e.toString()
-                                  );
-                              }
-
-                              if (total % 100 == 0) {
-                                  println(
-                                      "Progress: " + total +
-                                      " | Success: " + success +
-                                      " | Failed: " + failed
-                                  );
-                              }
-                          }
-
-                          r.println();
-                          r.println("Total: " + total);
-                          r.println("Successful: " + success);
-                          r.println("Failed: " + failed);
-                      }
-
-                      try (PrintWriter out = new PrintWriter(listing)) {
-
-                          CodeUnitIterator units =
-                              currentProgram.getListing().getCodeUnits(true);
-
-                          while (units.hasNext()) {
-
-                              CodeUnit unit = units.next();
-
-                              out.println(
-                                  unit.getAddress() + " | " + unit.toString()
-                              );
-                          }
-                      }
-
-                  } finally {
-
-                      decompiler.dispose();
-                  }
-
-                  println("TOTAL: " + total);
-                  println("SUCCESS: " + success);
-                  println("FAILED: " + failed);
-
-                  if (total > 0 && success == 0) {
-                      throw new Exception("No functions decompiled");
-                  }
-
-                  println("Export completed: " + cfile.getAbsolutePath());
-              }
-          }
-          JAVA
-
-      - name: Decompile all three libraries
-        run: |
-          set -euo pipefail
-
-          # Create Ghidra project directory
-          mkdir -p /tmp/ghidra-project
-
-          test -d /tmp/ghidra-project
-
-          mkdir -p output/decompiled output/logs
-
-          for lib in libGTASA.so libsamp.so libSCAnd.so; do
-
-            BASE="${lib%.so}"
-
-            DEST="$GITHUB_WORKSPACE/output/decompiled/$BASE"
-
-            mkdir -p "$DEST"
-
-            echo "================================"
-            echo "DECOMPILING: $lib"
-            echo "================================"
-
-            "$GHIDRA_DIR/support/analyzeHeadless" \
-              /tmp/ghidra-project \
-              "Project_$BASE" \
-              -import "$GITHUB_WORKSPACE/output/libraries/$lib" \
-              -overwrite \
-              -analysisTimeoutPerFile 300 \
-              -scriptPath "$GITHUB_WORKSPACE/scripts" \
-              -postScript ExportDecomp.java \
-                "$DEST" \
-                "$BASE" \
-              -deleteProject \
-              2>&1 | tee "output/logs/${BASE}.log"
-
-            if [ ! -s "$DEST/${BASE}.c" ]; then
-              echo "::error::Missing C output for $BASE"
-              exit 1
-            fi
-
-            if [ ! -s "$DEST/${BASE}_report.txt" ]; then
-              echo "::error::Missing report for $BASE"
-              exit 1
-            fi
-
-            echo "SUCCESS: $BASE"
-
-          done
-
-      - name: Generate library reports
-        if: always()
-        run: |
-          mkdir -p output/reports
-
-          for lib in output/libraries/*.so; do
-
-            [ -f "$lib" ] || continue
-
-            name=$(basename "$lib")
-
-            file "$lib" \
-              > "output/reports/${name}_info.txt"
-
-            sha256sum "$lib" \
-              >> "output/reports/${name}_info.txt"
-
-            readelf -h "$lib" \
-              > "output/reports/${name}_elf_header.txt" 2>&1 || true
-
-            readelf -Ws "$lib" \
-              > "output/reports/${name}_symbols.txt" 2>&1 || true
-
-            strings -a -n 4 "$lib" \
-              > "output/reports/${name}_strings.txt" 2>&1 || true
-
-          done
-
-      - name: Package results
-        if: always()
-        run: |
-          set -euo pipefail
-
-          mkdir -p output/final
-
-          for name in libGTASA libsamp libSCAnd; do
-
-            mkdir -p "output/final/$name"
-
-            if [ -d "output/decompiled/$name" ]; then
-              cp -a "output/decompiled/$name/." \
-                "output/final/$name/"
-            fi
-
-            if [ -f "output/libraries/$name.so" ]; then
-              cp "output/libraries/$name.so" \
-                "output/final/$name/"
-            fi
-
-            for report in output/reports/${name}.so_*; do
-              [ -f "$report" ] || continue
-
-              cp "$report" "output/final/$name/"
-            done
-
-          done
-
-          mkdir -p output/final/Analysis_Logs
-
-          cp -a output/logs/. \
-            output/final/Analysis_Logs/ 2>/dev/null || true
-
-          cd output/final
-
-          zip -qr "$GITHUB_WORKSPACE/NewLife_FULL_SOURCE.zip" .
-
-          cd "$GITHUB_WORKSPACE"
-
-          ls -lh NewLife_FULL_SOURCE.zip
-
-      - name: Upload results
-        if: always()
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NewLife-Full-Decompiled-Source
-          path: NewLife_FULL_SOURCE.zip
-          if-no-files-found: warn
-          retention-days: 30
-
-      - name: Final verification
-        if: always()
-        run: |
-          echo "========== RESULTS =========="
-
-          for name in libGTASA libsamp libSCAnd; do
-
-            CFILE="output/decompiled/$name/$name.c"
-
-            if [ -s "$CFILE" ]; then
-              echo "SUCCESS: $name"
-              wc -l "$CFILE"
-            else
-              echo "FAILED OR INCOMPLETE: $name"
-            fi
-
-          done
+          name: NewLife-APK
+          path: |
+            ${{ steps.gradle.outputs.dir }}/**/build/outputs/apk/**/*.apk
+          if-no-files-found: error
