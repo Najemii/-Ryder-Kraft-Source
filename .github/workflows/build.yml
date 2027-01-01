@@ -13,7 +13,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: NL
-      ZIP: NewLife_MonetLoader_source.zip
+      ZIP: NewLife_MonetLoader_source_NO_FILE_HASH_CHECK.zip
 
     steps:
       - uses: actions/setup-java@v4
@@ -30,12 +30,14 @@ jobs:
         run: |
           curl -L --fail --retry 3 -o apktool.jar \
             https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar
+
           if ! gh release download "$TAG" -p test.jks; then
             keytool -genkeypair -keystore test.jks -alias test \
               -storepass android -keypass android \
               -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Test"
             gh release upload "$TAG" test.jks
           fi
+
           BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
           java -jar apktool.jar b src/resources -o unsigned.apk
           "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
