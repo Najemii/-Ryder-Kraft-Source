@@ -56,8 +56,14 @@ jobs:
           fi
           DIR=$(dirname "$YML")
           echo "APP_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "-- native lib folders found:"
+          ls -d "$DIR"/lib/*/ 2>/dev/null || echo "  (none found under $DIR/lib)"
           for abi in armeabi-v7a arm64-v8a; do
-            ls -l "$DIR/lib/$abi/libsamp.so"
+            if [ -f "$DIR/lib/$abi/libsamp.so" ]; then
+              ls -l "$DIR/lib/$abi/libsamp.so"
+            else
+              echo "WARNING: no libsamp.so for $abi (source zip may only target one ABI)"
+            fi
           done
 
       - name: Download apktool
@@ -89,7 +95,7 @@ jobs:
           "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
           "$BT/apksigner" sign --ks signing.keystore --ks-pass pass:android \
             --ks-key-alias newlife --out NewLife.apk aligned.apk
-          "$BT/apksigner" verify NewLife.apk
+          "$BT/apksigner" verify --print-certs NewLife.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
