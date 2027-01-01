@@ -18,7 +18,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y unzip zip jq curl wget
+          sudo apt-get install -y unzip zip jq file binutils
 
       - name: Install Java
         uses: actions/setup-java@v5
@@ -30,6 +30,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+
           mkdir -p input extracted decompiled scripts
 
           gh release download NL \
@@ -37,112 +39,270 @@ jobs:
             --pattern "NewLife_integrity_check_candidates.zip" \
             --dir input
 
+          test -s input/NewLife_integrity_check_candidates.zip
+
       - name: Extract files
         run: |
+          set -euo pipefail
+
           unzip -o input/NewLife_integrity_check_candidates.zip \
             -d extracted
 
+          echo "Extracted files:"
+          find extracted -type f | wc -l
+
       - name: Download Ghidra
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          URL=$(curl -fsSL \
-            https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
-            | jq -r '.assets[] |
-              select(.name | endswith("-PUBLIC.zip")) |
-              .browser_download_url' | head -n 1)
+          set -euo pipefail
 
-          test -n "$URL"
-          wget -q "$URL" -O /tmp/ghidra.zip
+          mkdir -p /tmp/ghidra-download /opt/ghidra
 
-          sudo mkdir -p /opt/ghidra
-          sudo unzip -q /tmp/ghidra.zip -d /opt/ghidra
+          echo "Getting latest Ghidra release..."
 
-          echo "GHIDRA_DIR=$(find /opt/ghidra -mindepth 1 -maxdepth 1 -type d | head -n 1)" \
-            >> "$GITHUB_ENV"
+          GHIDRA_TAG=$(gh release view \
+            --repo NationalSecurityAgency/ghidra \
+            --json tagName \
+            --jq '.tagName')
+
+          if [ -z "$GHIDRA_TAG" ]; then
+            echo "ERROR: Could not identify Ghidra release"
+            exit 1
+          fi
+
+          echo "Ghidra release: $GHIDRA_TAG"
+
+          gh release download "$GHIDRA_TAG" \
+            --repo NationalSecurityAgency/ghidra \
+            --pattern '*-PUBLIC.zip' \
+            --dir /tmp/ghidra-download
+
+          GHIDRA_ZIP=$(find /tmp/ghidra-download \
+            -maxdepth 1 -type f \
+            -name '*-PUBLIC.zip' \
+            -print -quit)
+
+          if [ -z "$GHIDRA_ZIP" ] || [ ! -s "$GHIDRA_ZIP" ]; then
+            echo "ERROR: Ghidra ZIP was not downloaded"
+            exit 1
+          fi
+
+          echo "Extracting Ghidra..."
+
+          sudo unzip -q "$GHIDRA_ZIP" -d /opt/ghidra
+
+          GHIDRA_DIR=$(find /opt/ghidra \
+            -mindepth 1 -maxdepth 1 \
+            -type d -print -quit)
+
+          if [ -z "$GHIDRA_DIR" ]; then
+            echo "ERROR: Ghidra directory not found"
+            exit 1
+          fi
+
+          echo "GHIDRA_DIR=$GHIDRA_DIR" >> "$GITHUB_ENV"
+
+          test -x "$GHIDRA_DIR/support/analyzeHeadless"
+
+          echo "Ghidra installed successfully"
 
       - name: Create Ghidra decompiler script
         run: |
+          set -euo pipefail
+
           cat > scripts/ExportDecompiled.java <<'JAVA'
           import ghidra.app.decompiler.*;
           import ghidra.program.model.listing.*;
           import java.io.*;
 
           public class ExportDecompiled extends ghidra.app.script.GhidraScript {
+
               public void run() throws Exception {
+
                   String[] args = getScriptArgs();
-                  if (args.length < 1) return;
+
+                  if (args.length < 1) {
+                      println("Missing output directory");
+                      return;
+                  }
 
                   File dir = new File(args[0]);
                   dir.mkdirs();
 
-                  File file = new File(dir,
-                      currentProgram.getName() + "_decompiled.c");
+                  File output = new File(
+                      dir,
+                      currentProgram.getName() + "_decompiled.c"
+                  );
 
                   DecompInterface dec = new DecompInterface();
-                  dec.openProgram(currentProgram);
 
-                  try (PrintWriter out = new PrintWriter(file)) {
-                      out.println("/* Ghidra reconstructed pseudocode */");
+                  if (!dec.openProgram(currentProgram)) {
+                      println("Could not open program");
+                      dec.dispose();
+                      return;
+                  }
+
+                  int total = 0;
+                  int success = 0;
+
+                  try (PrintWriter out = new PrintWriter(
+                      new BufferedWriter(new FileWriter(output)))) {
+
+                      out.println("/*");
+                      out.println(" Ghidra reconstructed pseudocode");
+                      out.println(" NOT original source code");
+                      out.println("*/");
 
                       FunctionIterator it =
-                          currentProgram.getFunctionManager().getFunctions(true);
+                          currentProgram.getFunctionManager()
+                          .getFunctions(true);
 
                       while (it.hasNext() && !monitor.isCancelled()) {
+
                           Function f = it.next();
-                          out.println("\n/* " + f.getName() +
-                              " @ " + f.getEntryPoint() + " */");
+                          total++;
+
+                          out.println();
+                          out.println("/* Function: " +
+                              f.getName() + " */");
+
+                          out.println("/* Address: " +
+                              f.getEntryPoint() + " */");
 
                           try {
-                              DecompileResults r =
-                                  dec.decompileFunction(f, 60, monitor);
 
-                              if (r.decompileCompleted() &&
-                                  r.getDecompiledFunction() != null) {
-                                  out.println(r.getDecompiledFunction().getC());
+                              DecompileResults result =
+                                  dec.decompileFunction(
+                                      f, 120, monitor
+                                  );
+
+                              if (result.decompileCompleted() &&
+                                  result.getDecompiledFunction() != null) {
+
+                                  out.println(
+                                      result.getDecompiledFunction().getC()
+                                  );
+
+                                  success++;
+
                               } else {
-                                  out.println("/* Decompilation failed */");
+
+                                  out.println(
+                                      "/* Decompilation failed */"
+                                  );
                               }
+
                           } catch (Exception e) {
-                              out.println("/* Error: " + e.getMessage() + " */");
+
+                              out.println(
+                                  "/* Error: " + e.getMessage() + " */"
+                              );
                           }
                       }
+
+                      out.println();
+                      out.println("/* Total functions: " + total + " */");
+                      out.println("/* Decompiled: " + success + " */");
                   }
 
                   dec.dispose();
+
+                  println("Functions found: " + total);
+                  println("Functions decompiled: " + success);
+                  println("Output: " + output.getAbsolutePath());
               }
           }
           JAVA
 
       - name: Decompile all SO libraries
         run: |
-          find extracted -type f -name "*.so" | while read LIB; do
+          set -uo pipefail
+
+          mkdir -p decompiled
+
+          FOUND=0
+          SUCCESS=0
+          FAILED=0
+
+          while IFS= read -r -d '' LIB; do
+
+            FOUND=$((FOUND + 1))
+
             NAME=$(basename "$LIB" .so)
             SAFE=$(echo "$LIB" | tr '/ ' '__')
+
             OUT="$GITHUB_WORKSPACE/decompiled/$SAFE"
             PROJECT="/tmp/ghidra_$SAFE"
 
             mkdir -p "$OUT"
 
-            "$GHIDRA_DIR/support/analyzeHeadless" \
+            echo "=================================="
+            echo "Analyzing: $LIB"
+            echo "=================================="
+
+            file "$LIB" > "$OUT/binary_info.txt" || true
+
+            if "$GHIDRA_DIR/support/analyzeHeadless" \
               "$PROJECT" "$NAME" \
               -import "$GITHUB_WORKSPACE/$LIB" \
               -scriptPath "$GITHUB_WORKSPACE/scripts" \
               -postScript ExportDecompiled.java "$OUT" \
               -analysisTimeoutPerFile 600 \
-              -deleteProject \
-              || echo "WARNING: Analysis failed for $LIB"
-          done
+              -deleteProject; then
+
+              SUCCESS=$((SUCCESS + 1))
+
+            else
+
+              FAILED=$((FAILED + 1))
+
+              echo "WARNING: Analysis failed: $LIB"
+
+              echo "$LIB" >> decompiled/FAILED_LIBRARIES.txt
+
+            fi
+
+          done < <(find extracted -type f -name "*.so" -print0)
+
+          echo "Total SO files: $FOUND"
+          echo "Successful: $SUCCESS"
+          echo "Failed: $FAILED"
+
+          if [ "$FOUND" -eq 0 ]; then
+            echo "WARNING: No SO libraries found"
+          fi
 
       - name: Generate inventory
         if: always()
         run: |
-          find extracted decompiled -type f | sort \
-            > FILE_INVENTORY.txt
+          set -euo pipefail
+
+          {
+            echo "NEWLIFE FULL RECOVERY INVENTORY"
+            echo "================================"
+            echo ""
+            echo "EXTRACTED FILES:"
+            find extracted -type f | sort
+
+            echo ""
+            echo "DECOMPILED FILES:"
+            find decompiled -type f | sort
+
+          } > FILE_INVENTORY.txt
 
       - name: Create final ZIP
         if: always()
         run: |
+          set -euo pipefail
+
           zip -qr NewLife_FULL_RECOVERED.zip \
-            extracted decompiled FILE_INVENTORY.txt
+            extracted \
+            decompiled \
+            FILE_INVENTORY.txt
+
+          echo "Final archive:"
+          ls -lh NewLife_FULL_RECOVERED.zip
 
       - name: Upload final source
         if: always()
@@ -151,3 +311,4 @@ jobs:
           name: NewLife-Full-Recovered-Source
           path: NewLife_FULL_RECOVERED.zip
           retention-days: 30
+          if-no-files-found: warn
